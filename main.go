@@ -530,7 +530,7 @@ func refreshButtons() {
 		stopBtn.SetEnabled(true)
 	} else {
 		statusLb.SetText("○ 已停止")
-		statusLb.SetTextColor(walk.RGB(138, 138, 138))
+		statusLb.SetTextColor(walk.RGB(204, 61, 61))
 		startBtn.SetEnabled(true)
 		stopBtn.SetEnabled(false)
 	}
@@ -715,8 +715,8 @@ func main() {
 					PushButton{AssignTo: &startBtn, Text: "启动服务", MinSize: Size{Width: 96}, OnClicked: onStartClicked},
 					PushButton{AssignTo: &stopBtn, Text: "停止服务", MinSize: Size{Width: 96}, OnClicked: onStopClicked, Enabled: false},
 					PushButton{AssignTo: &restartBtn, Text: "保存并重启服务", MinSize: Size{Width: 120}, OnClicked: onSaveRestartClicked},
+					Label{AssignTo: &statusLb, Text: "○ 已停止", TextColor: walk.RGB(204, 61, 61)},
 					HSpacer{},
-					Label{AssignTo: &statusLb, Text: "○ 已停止"},
 				},
 			},
 			GroupBox{
