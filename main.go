@@ -1,29 +1,31 @@
 package main
 
 import (
-	crand "crypto/rand"
+	"bytes"
+	"context"
 	"crypto/ed25519"
 	"crypto/rand"
+	crand "crypto/rand"
 	"crypto/subtle"
-	"bytes"
 	"crypto/x509"
 	"encoding/base64"
 	"encoding/pem"
 	"flag"
 	"fmt"
+	"image/png"
 	"io"
 	"math/big"
 	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"image/png"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"time"
 
+	"github.com/UserExistsError/conpty"
 	"github.com/lxn/walk"
 	. "github.com/lxn/walk/declarative"
 	"github.com/pkg/sftp"
@@ -42,16 +44,16 @@ type appState struct {
 }
 
 var (
-	mw       *walk.MainWindow
-	logTE    *walk.TextEdit
-	statusLb *walk.Label
-	startBtn *walk.PushButton
-	stopBtn  *walk.PushButton
-	portEd   *walk.LineEdit
-	userEd   *walk.LineEdit
-	passEd   *walk.LineEdit
-	autoChk  *walk.CheckBox
-	adminChk *walk.CheckBox
+	mw         *walk.MainWindow
+	logTE      *walk.TextEdit
+	statusLb   *walk.Label
+	startBtn   *walk.PushButton
+	stopBtn    *walk.PushButton
+	portEd     *walk.LineEdit
+	userEd     *walk.LineEdit
+	passEd     *walk.LineEdit
+	autoChk    *walk.CheckBox
+	adminChk   *walk.CheckBox
 	restartBtn *walk.PushButton
 
 	st appState
@@ -438,25 +440,75 @@ func handleConn(c net.Conn, config *ssh.ServerConfig) {
 
 func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 	defer ch.Close()
+	ctx := &sessionCtx{ch: ch, user: user, ptyW: 120, ptyH: 30}
 	for req := range inReqs {
 		switch req.Type {
+		case "pty-req":
+			var p struct {
+				Term       string
+				Cols, Rows uint32
+				PixW, PixH uint32
+				Modes      string
+			}
+			if err := ssh.Unmarshal(req.Payload, &p); err == nil && p.Cols > 0 && p.Rows > 0 {
+				ctx.mu.Lock()
+				ctx.ptyW, ctx.ptyH = int(p.Cols), int(p.Rows)
+				ctx.mu.Unlock()
+			}
+			ctx.mu.Lock()
+			ctx.hasPty = true
+			ctx.mu.Unlock()
+			req.Reply(true, nil)
+		case "window-change":
+			var p struct {
+				Cols, Rows, PixW, PixH uint32
+			}
+			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
+				ctx.doResize(int(p.Cols), int(p.Rows))
+			}
 		case "exec":
-			var p struct{ Command string }
+			var p struct {
+				Command string
+			}
 			if err := ssh.Unmarshal(req.Payload, &p); err != nil {
 				req.Reply(false, nil)
 				continue
 			}
 			req.Reply(true, nil)
-			logf("执行: %s (user=%s)", p.Command, user)
-			runExec(ch, p.Command)
+			trimmed := strings.TrimSpace(p.Command)
+			// 终端(如 UniTerm)的 shell 集成探测命令: 静默成功, 不产生噪音
+			if strings.Contains(trimmed, "__UNITERM") || strings.HasPrefix(trimmed, "$__uniterm") {
+				logf("忽略终端集成探测: %s", trimmed)
+				ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
+				continue
+			}
+			logf("执行: %s (user=%s)", trimmed, user)
+			ctx.mu.Lock()
+			hasPty := ctx.hasPty
+			ctx.mu.Unlock()
+			if hasPty {
+				runPTY(ctx, "cmd /C "+trimmed)
+			} else {
+				runExec(ctx.ch, trimmed)
+			}
 			return
 		case "shell":
 			req.Reply(true, nil)
-			logf("打开 shell (user=%s)", user)
-			runShell(ch)
+			ctx.mu.Lock()
+			hasPty, pw, ph := ctx.hasPty, ctx.ptyW, ctx.ptyH
+			ctx.mu.Unlock()
+			if hasPty {
+				logf("打开 PTY 交互 shell (user=%s)", user)
+				runPTY(ctx, "cmd /C chcp 65001>nul & powershell.exe -NoProfile -NoLogo", pw, ph)
+			} else {
+				logf("打开 shell (user=%s)", user)
+				runShell(ch)
+			}
 			return
 		case "subsystem":
-			var p struct{ Name string }
+			var p struct {
+				Name string
+			}
 			if err := ssh.Unmarshal(req.Payload, &p); err != nil || p.Name != "sftp" {
 				req.Reply(false, nil)
 				continue
@@ -472,11 +524,8 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 				logf("SFTP 结束: %v", err)
 			}
 			srv.Close()
-			logf("SFTP 会话结束")
 			return
 		case "env":
-			req.Reply(true, nil)
-		case "pty-req":
 			req.Reply(true, nil)
 		case "signal":
 			req.Reply(true, nil)
@@ -496,6 +545,69 @@ func sendExitStatus(ch ssh.Channel, err error) {
 		code = 1
 	}
 	ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
+}
+
+type sessionCtx struct {
+	mu       sync.Mutex
+	ch       ssh.Channel
+	user     string
+	ptyW     int
+	ptyH     int
+	hasPty   bool
+	resizeFn func(w, h int)
+}
+
+func (c *sessionCtx) setResize(fn func(w, h int)) {
+	c.mu.Lock()
+	c.resizeFn = fn
+	c.mu.Unlock()
+}
+
+func (c *sessionCtx) doResize(w, h int) {
+	c.mu.Lock()
+	fn := c.resizeFn
+	c.mu.Unlock()
+	if fn != nil {
+		fn(w, h)
+	}
+}
+
+// runPTY 在 ConPTY 伪终端中运行命令行, 提供真实的交互式终端体验
+func runPTY(ctx *sessionCtx, commandLine string, dims ...int) {
+	w, h := ctx.ptyW, ctx.ptyH
+	if len(dims) == 2 {
+		w, h = dims[0], dims[1]
+	}
+	cpt, err := conpty.Start(commandLine, conpty.ConPtyDimensions(w, h))
+	if err != nil {
+		logf("ConPTY 启动失败: %v", err)
+		fmt.Fprintf(ctx.ch, "pty error: %v\r\n", err)
+		ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+		return
+	}
+	defer cpt.Close()
+
+	ctx.setResize(func(width, height int) {
+		_ = cpt.Resize(width, height)
+	})
+
+	done := make(chan struct{})
+	go func() {
+		_, _ = io.Copy(ctx.ch, cpt)
+		close(done)
+	}()
+	go func() {
+		_, _ = io.Copy(cpt, ctx.ch)
+	}()
+
+	exitCode, werr := cpt.Wait(context.Background())
+	ctx.setResize(nil)
+
+	code := uint32(0)
+	if werr != nil || exitCode != 0 {
+		code = 1
+	}
+	ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
 }
 
 func runExec(ch ssh.Channel, command string) {
@@ -670,8 +782,8 @@ func main() {
 				Children: []Widget{
 					Label{Text: "监听端口:"},
 					Composite{
-						Layout:    HBox{MarginsZero: true, Spacing: 8},
-						MaxSize:   Size{Height: 24},
+						Layout:  HBox{MarginsZero: true, Spacing: 8},
+						MaxSize: Size{Height: 24},
 						Children: []Widget{
 							LineEdit{AssignTo: &portEd, Text: fmt.Sprint(p), MaxSize: Size{Width: 220}},
 							Label{AssignTo: &statusLb, Text: "○ 未运行", TextColor: walk.RGB(204, 61, 61)},
@@ -680,8 +792,8 @@ func main() {
 					},
 					Label{Text: "用户名:"},
 					Composite{
-						Layout:    HBox{MarginsZero: true},
-						MaxSize:   Size{Height: 24},
+						Layout:  HBox{MarginsZero: true},
+						MaxSize: Size{Height: 24},
 						Children: []Widget{
 							LineEdit{AssignTo: &userEd, Text: u, MaxSize: Size{Width: 220}},
 							VSpacer{},
@@ -689,8 +801,8 @@ func main() {
 					},
 					Label{Text: "密码:"},
 					Composite{
-						Layout:    HBox{MarginsZero: true},
-						MaxSize:   Size{Height: 24},
+						Layout:  HBox{MarginsZero: true},
+						MaxSize: Size{Height: 24},
 						Children: []Widget{
 							LineEdit{AssignTo: &passEd, Text: pw, MaxSize: Size{Width: 220}},
 							VSpacer{},
@@ -711,8 +823,8 @@ func main() {
 					CheckBox{AssignTo: &adminChk, Text: "以管理员身份运行（勾选后自动提权重启，每次启动需 UAC 确认）", Checked: adminWanted, ColumnSpan: 2, OnClicked: onAdminChkClicked},
 					Label{Text: "密钥:"},
 					Composite{
-						Layout:    HBox{MarginsZero: true, Spacing: 8},
-						MaxSize:   Size{Height: 24},
+						Layout:  HBox{MarginsZero: true, Spacing: 8},
+						MaxSize: Size{Height: 24},
 						Children: []Widget{
 							PushButton{Text: "授权密钥", MinSize: Size{Width: 90}, OnClicked: onOpenAuthKeysClicked},
 							VSpacer{},

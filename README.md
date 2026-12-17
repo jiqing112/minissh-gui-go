@@ -29,7 +29,7 @@
 - **SSH 远程命令行**：exec 模式执行命令，回传 stdout / stderr 与退出码
 - **SFTP 文件传输**：标准 SFTP 子系统，WinSCP / FileZilla / psftp / sftp 等客户端直接可用（同端口、同账号）
 - **密码 + 公钥双认证**：密码登录之外，支持 OpenSSH `authorized_keys` 格式的公钥免密登录（界面一键打开授权文件，改完立即生效）
-- **PowerShell 交互 Shell**
+- **真 PTY 交互式 PowerShell**（Windows ConPTY）：提示符、颜色、PSReadLine 历史记录完整可用
 - **首次运行零配置**：自动生成端口 / 用户名（`minissh-计算机名`）/ 16 位随机密码，并持久化到 `mini_ssh_config.ini`
 - **配置记忆**：界面修改后自动保存，下次启动按上次配置直接监听
 - **以管理员身份运行**：勾选后自动提权重启并记住选择，远程命令天然带管理员权限
