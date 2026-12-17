@@ -1,0 +1,35 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26'
+
+      - name: Build
+        run: go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
+
+      - name: Package
+        shell: pwsh
+        run: |
+          Compress-Archive -Path MiniSSHServer.exe -DestinationPath "MiniSSHServer-${{ github.ref_name }}-windows-amd64.zip"
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: MiniSSHServer-${{ github.ref_name }}-windows-amd64.zip
+          generate_release_notes: true

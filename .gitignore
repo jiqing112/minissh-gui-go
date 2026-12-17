@@ -1,0 +1,13 @@
+# build artifacts
+*.exe
+*.zip
+rsrc.syso.bak
+
+# runtime files (generated next to the exe)
+mini_ssh_config.ini
+mini_ssh_host_key.pem
+minissh_debug.log
+known_hosts
+
+# tooling
+/tmp/
