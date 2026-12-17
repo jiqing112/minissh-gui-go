@@ -25,7 +25,7 @@
 
 交互式登录体验**有意不做重点**。AI Agent 的标准用法是 exec 模式：每次连接执行一条命令、拿输出和退出码、断开——稳定、可解析、无状态残留。
 
-附带 ConPTY 交互 shell（shell 请求）属于 best-effort：中文错误输出依赖客户端 UTF-8 编码、回显体验不完整、终端 shell 集成探测（UniTerm/WindTerm 的 `__UNITERM` 类探测）会被静默吸收。人类远程运维请使用 OpenSSH / Bitvise 等成熟方案。
+附带交互 shell（默认 cmd，回显与提示符由 Windows 控制台保证；可随时输入 `powershell` 进入 PowerShell）：中文输出为 UTF-8，**客户端会话编码需设置为 UTF-8** 否则中文乱码。终端 shell 集成探测（UniTerm/WindTerm 的 `__UNITERM` 类探测）会被静默吸收。
 
 ## 能力
 
@@ -39,6 +39,7 @@
 | 配置记忆 | ini 持久化，界面或记事本修改均生效 |
 | 管理员模式 | 勾选后自动提权重启并记住，远程命令带管理员权限 |
 | 终端兼容 | 终端 shell 集成探测（UniTerm/WindTerm 的 CWD 探测等）静默吸收，不产生噪音 |
+| 交互 shell | 默认 cmd（输入回显可靠），`window-change` 实时跟随终端尺寸 |
 
 ## AI Agent 调用示例
 

@@ -487,7 +487,7 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			hasPty := ctx.hasPty
 			ctx.mu.Unlock()
 			if hasPty {
-				runPTY(ctx, "cmd /C "+trimmed)
+				runPTY(ctx, "cmd /C "+trimmed, false)
 			} else {
 				runExec(ctx.ch, trimmed)
 			}
@@ -499,7 +499,7 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			ctx.mu.Unlock()
 			if hasPty {
 				logf("打开 PTY 交互 shell (user=%s)", user)
-				runPTY(ctx, "cmd /C chcp 65001>nul & powershell.exe -NoProfile -NoLogo", pw, ph)
+				runPTY(ctx, "cmd /C chcp 65001>nul & echo [MiniSSH session ready - type exit to disconnect] & cmd /K", false, pw, ph)
 			} else {
 				logf("打开 shell (user=%s)", user)
 				runShell(ch)
@@ -573,12 +573,17 @@ func (c *sessionCtx) doResize(w, h int) {
 }
 
 // runPTY 在 ConPTY 伪终端中运行命令行, 提供真实的交互式终端体验
-func runPTY(ctx *sessionCtx, commandLine string, dims ...int) {
+// echoInput=true 时由服务端回显用户输入 (ConPTY 不回显, 回显是终端的职责)
+func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
 	w, h := ctx.ptyW, ctx.ptyH
 	if len(dims) == 2 {
 		w, h = dims[0], dims[1]
 	}
-	cpt, err := conpty.Start(commandLine, conpty.ConPtyDimensions(w, h))
+	opts := []conpty.ConPtyOption{conpty.ConPtyDimensions(w, h)}
+	if wd := os.Getenv("USERPROFILE"); wd != "" {
+		opts = append(opts, conpty.ConPtyWorkDir(wd))
+	}
+	cpt, err := conpty.Start(commandLine, opts...)
 	if err != nil {
 		logf("ConPTY 启动失败: %v", err)
 		fmt.Fprintf(ctx.ch, "pty error: %v\r\n", err)
@@ -597,7 +602,19 @@ func runPTY(ctx *sessionCtx, commandLine string, dims ...int) {
 		close(done)
 	}()
 	go func() {
-		_, _ = io.Copy(cpt, ctx.ch)
+		buf := make([]byte, 32*1024)
+		for {
+			n, err := ctx.ch.Read(buf)
+			if n > 0 {
+				_, _ = cpt.Write(buf[:n])
+				if echoInput {
+					_, _ = ctx.ch.Write(buf[:n])
+				}
+			}
+			if err != nil {
+				return
+			}
+		}
 	}()
 
 	exitCode, werr := cpt.Wait(context.Background())
