@@ -197,6 +197,32 @@ func flagPassed(names ...string) bool {
 	return false
 }
 
+func authKeysPath() string {
+	exe, err := os.Executable()
+	if err != nil {
+		return "mini_ssh_authorized_keys"
+	}
+	return filepath.Join(filepath.Dir(exe), "mini_ssh_authorized_keys")
+}
+
+func loadAuthorizedKeys() ([]ssh.PublicKey, error) {
+	data, err := os.ReadFile(authKeysPath())
+	if err != nil {
+		return nil, err
+	}
+	var keys []ssh.PublicKey
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		if k, _, _, _, err := ssh.ParseAuthorizedKey([]byte(line)); err == nil {
+			keys = append(keys, k)
+		}
+	}
+	return keys, nil
+}
+
 func genPassword(n int) string {
 	const set = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
 	b := make([]byte, n)
@@ -333,6 +359,22 @@ func startServer() error {
 			}
 			logf("认证失败: %s@%s", c.User(), c.RemoteAddr())
 			return nil, fmt.Errorf("auth denied")
+		},
+		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			keys, err := loadAuthorizedKeys()
+			if err != nil || len(keys) == 0 {
+				return nil, fmt.Errorf("no authorized keys")
+			}
+			fp := ssh.FingerprintSHA256(key)
+			mine := key.Marshal()
+			for _, k := range keys {
+				if k.Type() == key.Type() && bytes.Equal(k.Marshal(), mine) {
+					logf("公钥登录成功: %s@%s (指纹 %s)", c.User(), c.RemoteAddr(), fp)
+					return &ssh.Permissions{}, nil
+				}
+			}
+			logf("公钥认证失败(未授权): %s@%s (指纹 %s)", c.User(), c.RemoteAddr(), fp)
+			return nil, fmt.Errorf("key not authorized")
 		},
 	}
 	config.AddHostKey(signer)
@@ -528,6 +570,23 @@ func onStopClicked() {
 	refreshButtons()
 }
 
+func onOpenAuthKeysClicked() {
+	p := authKeysPath()
+	if _, err := os.Stat(p); os.IsNotExist(err) {
+		header := "# 公钥登录授权文件：每行一个 OpenSSH 公钥，例如\n" +
+			"# ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... my-laptop\n" +
+			"# 修改后立即生效，无需重启服务\n"
+		if err := os.WriteFile(p, []byte(header), 0644); err != nil {
+			logf("创建授权文件失败: %v", err)
+			return
+		}
+	}
+	if err := exec.Command("notepad.exe", p).Start(); err != nil {
+		logf("打开记事本失败: %v", err)
+	}
+	logf("已打开授权密钥文件: %s", filepath.Base(p))
+}
+
 func main() {
 	port := flag.Int("port", 58022, "监听端口")
 	user := flag.String("user", "", "登录用户名（留空=自动生成 minissh-计算机名）")
@@ -614,6 +673,7 @@ func main() {
 					LineEdit{AssignTo: &passEd, Text: pw},
 					CheckBox{AssignTo: &autoChk, Text: "启动程序后自动开始监听（记住配置）", Checked: as, ColumnSpan: 2},
 					CheckBox{AssignTo: &adminChk, Text: "以管理员身份运行（勾选后自动提权重启，每次启动需 UAC 确认）", Checked: adminWanted, ColumnSpan: 2, OnClicked: onAdminChkClicked},
+					PushButton{Text: "打开授权密钥文件（公钥登录，OpenSSH authorized_keys 格式，每行一个公钥）", ColumnSpan: 2, OnClicked: onOpenAuthKeysClicked},
 					Label{Text: "功能: SSH 远程命令行 + SFTP 文件传输（同端口同账号，WinSCP/psftp 可连）", ColumnSpan: 2},
 				},
 			},

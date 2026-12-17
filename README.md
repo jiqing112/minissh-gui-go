@@ -28,6 +28,7 @@
 
 - **SSH 远程命令行**：exec 模式执行命令，回传 stdout / stderr 与退出码
 - **SFTP 文件传输**：标准 SFTP 子系统，WinSCP / FileZilla / psftp / sftp 等客户端直接可用（同端口、同账号）
+- **密码 + 公钥双认证**：密码登录之外，支持 OpenSSH `authorized_keys` 格式的公钥免密登录（界面一键打开授权文件，改完立即生效）
 - **PowerShell 交互 Shell**
 - **首次运行零配置**：自动生成端口 / 用户名（`minissh-计算机名`）/ 16 位随机密码，并持久化到 `mini_ssh_config.ini`
 - **配置记忆**：界面修改后自动保存，下次启动按上次配置直接监听
@@ -51,6 +52,18 @@ WinSCP / FileZilla / psftp / sftp   # 地址端口同上，协议选 SFTP
 ```
 
 > 想从公网访问内网机器？把它和 [frp](https://github.com/fatedier/frp) 等内网穿透工具组合即可（本仓库只包含 SSH 服务端本身）。
+
+## 公钥登录（免密）
+
+界面点击 **"打开授权密钥文件"** 按钮，把你的公钥（OpenSSH `authorized_keys` 格式）粘进去保存即可：
+
+```text
+# mini_ssh_authorized_keys —— 每行一个公钥，# 开头为注释
+ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... my-laptop
+ssh-rsa AAAAB3NzaC1yc2E... my-desktop
+```
+
+之后客户端带私钥连接即免密登录，无需密码。授权文件**改动即时生效**，无需重启服务；公钥认证与密码认证相互独立、可同时使用。任何用户名均可配合有效私钥登录。
 
 ## 配置
 
