@@ -46,7 +46,6 @@ var (
 	logTE    *walk.TextEdit
 	statusLb *walk.Label
 	startBtn *walk.PushButton
-	stopBtn  *walk.PushButton
 	portEd   *walk.LineEdit
 	userEd   *walk.LineEdit
 	passEd   *walk.LineEdit
@@ -521,16 +520,27 @@ func runShell(ch ssh.Channel) {
 
 func refreshButtons() {
 	st.mu.Lock()
+	running, port := st.running, st.port
+	st.mu.Unlock()
+	if running {
+		statusLb.SetText("● 运行中 · " + fmt.Sprint(port))
+		statusLb.SetTextColor(walk.RGB(34, 170, 90))
+		startBtn.SetText("停止")
+	} else {
+		statusLb.SetText("○ 未运行")
+		statusLb.SetTextColor(walk.RGB(138, 138, 138))
+		startBtn.SetText("启动")
+	}
+}
+
+func onToggleClicked() {
+	st.mu.Lock()
 	running := st.running
 	st.mu.Unlock()
 	if running {
-		statusLb.SetText("● 运行中  端口 " + fmt.Sprint(st.port))
-		startBtn.SetEnabled(false)
-		stopBtn.SetEnabled(true)
+		onStopClicked()
 	} else {
-		statusLb.SetText("○ 已停止")
-		startBtn.SetEnabled(true)
-		stopBtn.SetEnabled(false)
+		onStartClicked()
 	}
 }
 
@@ -656,44 +666,39 @@ func main() {
 
 	mwDecl := MainWindow{
 		AssignTo: &mw,
-		Title:    "Mini SSH Server - 内网机器远程运维通道",
-		MinSize:  Size{Width: 520, Height: 460},
-		Size:     Size{Width: 520, Height: 460},
-		Layout:   VBox{MarginsZero: false},
+		Title:    "Mini SSH Server",
+		MinSize:  Size{Width: 480, Height: 400},
+		Size:     Size{Width: 520, Height: 430},
+		Font:     Font{Family: "Segoe UI", PointSize: 9},
+		Layout:   VBox{Margins: Margins{Left: 16, Top: 14, Right: 16, Bottom: 14}, Spacing: 10},
 		Children: []Widget{
-			GroupBox{
-				Title:  "设置",
-				Layout: Grid{Columns: 2},
+			Composite{
+				Layout: HBox{MarginsZero: true, Spacing: 8},
 				Children: []Widget{
-					Label{Text: "监听端口:"},
-					LineEdit{AssignTo: &portEd, Text: fmt.Sprint(p)},
-					Label{Text: "用户名:"},
-					LineEdit{AssignTo: &userEd, Text: u},
-					Label{Text: "密码:"},
-					LineEdit{AssignTo: &passEd, Text: pw},
-					CheckBox{AssignTo: &autoChk, Text: "启动程序后自动开始监听（记住配置）", Checked: as, ColumnSpan: 2},
-					CheckBox{AssignTo: &adminChk, Text: "以管理员身份运行（勾选后自动提权重启，每次启动需 UAC 确认）", Checked: adminWanted, ColumnSpan: 2, OnClicked: onAdminChkClicked},
-					PushButton{Text: "打开授权密钥文件（公钥登录，OpenSSH authorized_keys 格式，每行一个公钥）", ColumnSpan: 2, OnClicked: onOpenAuthKeysClicked},
-					Label{Text: "功能: SSH 远程命令行 + SFTP 文件传输（同端口同账号，WinSCP/psftp 可连）", ColumnSpan: 2},
+					LineEdit{AssignTo: &portEd, Text: fmt.Sprint(p), CueBanner: "端口", MinSize: Size{Width: 76}},
+					LineEdit{AssignTo: &userEd, Text: u, CueBanner: "用户名"},
+					LineEdit{AssignTo: &passEd, Text: pw, CueBanner: "密码"},
 				},
 			},
 			Composite{
-				Layout: HBox{MarginsZero: true},
+				Layout: HBox{MarginsZero: true, Spacing: 8},
 				Children: []Widget{
-					PushButton{AssignTo: &startBtn, Text: "启动服务", MinSize: Size{Width: 100}, OnClicked: onStartClicked},
-					PushButton{AssignTo: &stopBtn, Text: "停止服务", MinSize: Size{Width: 100}, OnClicked: onStopClicked, Enabled: false},
-					PushButton{AssignTo: &restartBtn, Text: "保存并重启服务", MinSize: Size{Width: 120}, OnClicked: onSaveRestartClicked},
+					CheckBox{AssignTo: &autoChk, Text: "自动监听", Checked: as},
+					CheckBox{AssignTo: &adminChk, Text: "管理员模式", Checked: adminWanted, OnClicked: onAdminChkClicked},
 					HSpacer{},
-					Label{AssignTo: &statusLb, Text: "○ 已停止"},
+					PushButton{Text: "授权密钥", OnClicked: onOpenAuthKeysClicked},
 				},
 			},
-			GroupBox{
-				Title:  "日志",
-				Layout: VBox{},
+			Composite{
+				Layout: HBox{MarginsZero: true, Spacing: 8},
 				Children: []Widget{
-					TextEdit{AssignTo: &logTE, ReadOnly: true, VScroll: true},
+					PushButton{AssignTo: &startBtn, Text: "启动", MinSize: Size{Width: 84}, OnClicked: onToggleClicked},
+					PushButton{AssignTo: &restartBtn, Text: "重启", MinSize: Size{Width: 84}, OnClicked: onSaveRestartClicked},
+					HSpacer{},
+					Label{AssignTo: &statusLb, Text: "○ 未运行", TextColor: walk.RGB(138, 138, 138)},
 				},
 			},
+			TextEdit{AssignTo: &logTE, ReadOnly: true, VScroll: true, Font: Font{Family: "Consolas", PointSize: 9}},
 		},
 	}
 	if appIcon != nil {
