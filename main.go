@@ -695,6 +695,19 @@ func main() {
 							VSpacer{},
 						},
 					},
+					// 服务控制按钮行(启动/停止/保存并重启 + 运行状态): 用户要求
+					// 紧跟密码行之后, 盖章前先能看到当前服务状态再动配置
+					Composite{
+						Layout:     HBox{MarginsZero: true, Spacing: 8},
+						ColumnSpan: 2,
+						Children: []Widget{
+							PushButton{AssignTo: &startBtn, Text: "启动服务", MinSize: Size{Width: 96}, OnClicked: onStartClicked},
+							PushButton{AssignTo: &stopBtn, Text: "停止服务", MinSize: Size{Width: 96}, OnClicked: onStopClicked, Enabled: false},
+							PushButton{AssignTo: &restartBtn, Text: "保存并重启服务", MinSize: Size{Width: 120}, OnClicked: onSaveRestartClicked},
+							Label{AssignTo: &statusLb, Text: "○ 已停止", TextColor: walk.RGB(204, 61, 61)},
+							HSpacer{},
+						},
+					},
 					CheckBox{AssignTo: &autoChk, Text: "启动程序后自动开始监听（记住配置）", Checked: as, ColumnSpan: 2},
 					CheckBox{AssignTo: &adminChk, Text: "以管理员身份运行（勾选后自动提权重启，每次启动需 UAC 确认）", Checked: adminWanted, ColumnSpan: 2, OnClicked: onAdminChkClicked},
 					Label{Text: "密钥:"},
@@ -707,16 +720,6 @@ func main() {
 						},
 					},
 					Label{Text: "功能: SSH 远程命令行 + SFTP 文件传输（同端口同账号，WinSCP/psftp 可连）", ColumnSpan: 2},
-				},
-			},
-			Composite{
-				Layout: HBox{MarginsZero: true, Spacing: 8},
-				Children: []Widget{
-					PushButton{AssignTo: &startBtn, Text: "启动服务", MinSize: Size{Width: 96}, OnClicked: onStartClicked},
-					PushButton{AssignTo: &stopBtn, Text: "停止服务", MinSize: Size{Width: 96}, OnClicked: onStopClicked, Enabled: false},
-					PushButton{AssignTo: &restartBtn, Text: "保存并重启服务", MinSize: Size{Width: 120}, OnClicked: onSaveRestartClicked},
-					Label{AssignTo: &statusLb, Text: "○ 已停止", TextColor: walk.RGB(204, 61, 61)},
-					HSpacer{},
 				},
 			},
 			GroupBox{
