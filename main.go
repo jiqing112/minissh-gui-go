@@ -670,10 +670,11 @@ func main() {
 				Children: []Widget{
 					Label{Text: "监听端口:"},
 					Composite{
-						Layout:    HBox{MarginsZero: true},
+						Layout:    HBox{MarginsZero: true, Spacing: 8},
 						MaxSize:   Size{Height: 24},
 						Children: []Widget{
 							LineEdit{AssignTo: &portEd, Text: fmt.Sprint(p), MaxSize: Size{Width: 220}},
+							Label{AssignTo: &statusLb, Text: "○ 未运行", TextColor: walk.RGB(204, 61, 61)},
 							VSpacer{},
 						},
 					},
@@ -695,8 +696,7 @@ func main() {
 							VSpacer{},
 						},
 					},
-					// 服务控制按钮行(启动/停止/保存并重启 + 运行状态): 用户要求
-					// 紧跟密码行之后, 盖章前先能看到当前服务状态再动配置
+					// 服务控制按钮行(启动/停止/保存并重启): 用户要求紧跟密码行之后
 					Composite{
 						Layout:     HBox{MarginsZero: true, Spacing: 8},
 						ColumnSpan: 2,
@@ -704,7 +704,6 @@ func main() {
 							PushButton{AssignTo: &startBtn, Text: "启动服务", MinSize: Size{Width: 96}, OnClicked: onStartClicked},
 							PushButton{AssignTo: &stopBtn, Text: "停止服务", MinSize: Size{Width: 96}, OnClicked: onStopClicked, Enabled: false},
 							PushButton{AssignTo: &restartBtn, Text: "保存并重启服务", MinSize: Size{Width: 120}, OnClicked: onSaveRestartClicked},
-							Label{AssignTo: &statusLb, Text: "○ 已停止", TextColor: walk.RGB(204, 61, 61)},
 							HSpacer{},
 						},
 					},
@@ -754,6 +753,10 @@ func main() {
 		onStartClicked()
 		dbgLog("自动启动完成")
 	}
+
+	// 在消息循环运行后于 UI 线程上再刷新一次状态颜色:
+	// 窗口显示前设置的颜色会被首帧绘制丢弃
+	mw.Synchronize(refreshButtons)
 
 	mw.Run()
 }
