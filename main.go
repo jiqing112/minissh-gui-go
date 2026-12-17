@@ -787,7 +787,7 @@ func main() {
 
 	mwDecl := MainWindow{
 		AssignTo: &mw,
-		Title:    "Mini SSH Server - 内网机器远程运维通道",
+		Title:    "Mini SSH Server",
 		MinSize:  Size{Width: 520, Height: 460},
 		Size:     Size{Width: 520, Height: 460},
 		Font:     Font{Family: "Segoe UI", PointSize: 9},
