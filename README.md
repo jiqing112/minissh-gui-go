@@ -6,118 +6,87 @@
 
 <p align="center">
   <a href="https://github.com/jiqing112/minissh-gui-go/actions/workflows/build.yml"><img src="https://github.com/jiqing112/minissh-gui-go/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/jiqing112/minissh-gui-go/releases/latest"><img src="https://img.shields.io/github/v/release/jiqing112/minissh-gui-go?include_prereleases" alt="Release"></a>
+  <img src="https://img.shields.io/github/v/release/jiqing112/minissh-gui-go" alt="Release">
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="Platform">
   <img src="https://img.shields.io/badge/CGO-disabled-success" alt="CGO">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
 </p>
 
-一款用 **Go 编写的 Windows 单文件 SSH / SFTP 服务器**，带原生图形界面。
-绿色便携、零运行时依赖、双击即用——适合给内网 Windows 机器快速开通一条远程运维通道（远程命令行 + 文件传输）。
+**给 AI Agent 和自动化脚本用的 Windows SSH/SFTP 运维通道。**
 
-> GUI 基于 [lxn/walk](https://github.com/lxn/walk)（纯 Go 调用 Win32 API，**无 CGO**，不需要 MinGW），
+单文件、零依赖、带 GUI 控制面板。设计目标是让 AI（Claude/ZCode 等 Agent）或运维脚本通过标准 SSH 协议远程操作一台 Windows 机器：执行命令、传文件、按退出码判断结果——不面向人类交互式使用。
+
+> GUI 基于 [lxn/walk](https://github.com/lxn/walk)（纯 Go Win32，无 CGO）；
 > SSH/SFTP 基于 [golang.org/x/crypto](https://github.com/golang.org/x/crypto) 与 [pkg/sftp](https://github.com/pkg/sftp)。
 
-## 截图
+![GUI](screenshots/gui-running.png)
 
-| 启动后自动监听 | 待启动 |
+## 定位说明：这是给 AI 用的，不是给人用的
+
+交互式登录体验**有意不做重点**。AI Agent 的标准用法是 exec 模式：每次连接执行一条命令、拿输出和退出码、断开——稳定、可解析、无状态残留。
+
+附带 ConPTY 交互 shell（shell 请求）属于 best-effort：中文错误输出依赖客户端 UTF-8 编码、回显体验不完整、终端 shell 集成探测（UniTerm/WindTerm 的 `__UNITERM` 类探测）会被静默吸收。人类远程运维请使用 OpenSSH / Bitvise 等成熟方案。
+
+## 能力
+
+| 能力 | 说明 |
 | --- | --- |
-| ![running](screenshots/gui-running.png) | ![stopped](screenshots/gui-stopped.png) |
+| SSH exec | 单命令执行，合并回传 stdout/stderr + 退出码 |
+| SFTP | 标准 SFTP 子系统，任意客户端/SDK 可用（WinSCP、psftp、paramiko、go sftp.NewClient...） |
+| 脚本管道 | `powershell -Command -` 从 stdin 读脚本，长脚本免上传执行 |
+| 认证 | 密码 + OpenSSH 公钥（authorized_keys）双通道，互不影响 |
+| 首次零配置 | 自动生成端口(58022)/用户名(`minissh-计算机名`)/16位随机密码并持久化 |
+| 配置记忆 | ini 持久化，界面或记事本修改均生效 |
+| 管理员模式 | 勾选后自动提权重启并记住，远程命令带管理员权限 |
+| 终端兼容 | 终端 shell 集成探测（UniTerm/WindTerm 的 CWD 探测等）静默吸收，不产生噪音 |
 
-## 功能特性
+## AI Agent 调用示例
 
-- **SSH 远程命令行**：exec 模式执行命令，回传 stdout / stderr 与退出码
-- **SFTP 文件传输**：标准 SFTP 子系统，WinSCP / FileZilla / psftp / sftp 等客户端直接可用（同端口、同账号）
-- **密码 + 公钥双认证**：密码登录之外，支持 OpenSSH `authorized_keys` 格式的公钥免密登录（界面一键打开授权文件，改完立即生效）
-- **真 PTY 交互式 PowerShell**（Windows ConPTY）：提示符、颜色、PSReadLine 历史记录完整可用
-- **首次运行零配置**：自动生成端口 / 用户名（`minissh-计算机名`）/ 16 位随机密码，并持久化到 `mini_ssh_config.ini`
-- **配置记忆**：界面修改后自动保存，下次启动按上次配置直接监听
-- **以管理员身份运行**：勾选后自动提权重启并记住选择，远程命令天然带管理员权限
-- **保存并重启服务**：改完配置一键生效
-- 主机密钥自动生成并持久化（删除后自动重建）
-- 实时连接 / 执行日志
-
-## 快速开始
-
-1. 从 [Releases](https://github.com/jiqing112/minissh-gui-go/releases/latest) 下载 `MiniSSHServer.exe`（单文件，约 8 MB）
-2. 双击运行——首次启动会自动生成随机账号密码并开始监听（默认端口 `58022`）
-3. 在另一台机器上连接：
+服务器运行后（默认 `58022`，账号密码见 `mini_ssh_config.ini` 或 GUI）：
 
 ```bash
-# SSH 命令行
-ssh -p 58022 minissh-yourpc@<这台机器的IP>
+# 单命令 + 退出码（exec 模式，最稳定的通道）
+ssh -p 58022 user@host "powershell -NoProfile -Command \"Get-PSDrive C\""
 
-# SFTP（任选其一）
-WinSCP / FileZilla / psftp / sftp   # 地址端口同上，协议选 SFTP
+# PowerShell 复杂脚本：stdin 管道，免引号地狱
+ssh -p 58022 user@host "powershell -NoProfile -Command -" < task.ps1
+
+# SFTP 传文件（psftp 示例；WinSCP/paramiko 同理）
+psftp -P 58022 -pw PASS user@host -b cmds.txt
+
+# Windows 自带 OpenSSH + 密钥登录
+ssh -i id_ed25519 -p 58022 user@host "hostname"
 ```
 
-> 想从公网访问内网机器？把它和 [frp](https://github.com/fatedier/frp) 等内网穿透工具组合即可（本仓库只包含 SSH 服务端本身）。
+Agent 侧要点：
+- 每条命令独立进程，exit-status 即真实退出码，stdout/stderr 合并回传
+- 长脚本走 stdin 管道；参数复杂时用 `powershell -EncodedCommand <base64>` 彻底绕开转义
+- 公钥放 `mini_ssh_authorized_keys`（界面按钮一键打开），改完即时生效无需重启
+- 终端集成探测（`__UNITERM` 等）自动静默成功，不会污染输出
 
-## 公钥登录（免密）
+## 安装
 
-界面点击 **"打开授权密钥文件"** 按钮，把你的公钥（OpenSSH `authorized_keys` 格式）粘进去保存即可：
-
-```text
-# mini_ssh_authorized_keys —— 每行一个公钥，# 开头为注释
-ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA... my-laptop
-ssh-rsa AAAAB3NzaC1yc2E... my-desktop
-```
-
-之后客户端带私钥连接即免密登录，无需密码。授权文件**改动即时生效**，无需重启服务；公钥认证与密码认证相互独立、可同时使用。任何用户名均可配合有效私钥登录。
-
-## 配置
-
-程序的所有配置保存在 exe 同目录的 `mini_ssh_config.ini`，界面修改会自动写入；也可以直接用记事本编辑后重启程序：
-
-```ini
-port=58022
-user=minissh-yourpc
-pass=你的密码
-autostart=1
-admin=0
-```
-
-| 键 | 含义 |
-| --- | --- |
-| `port` | SSH / SFTP 监听端口（默认 `58022`） |
-| `user` | 登录用户名（留空 = 任意用户名均可，密码为准） |
-| `pass` | 登录密码（与 Windows 账号无关，命令以运行程序的账号身份执行） |
-| `autostart` | `1` = 打开程序即自动开始监听 |
-| `admin` | `1` = 每次启动自动请求管理员权限（UAC 确认） |
-
-命令行参数（优先级高于 ini，便于脚本调用）：
-
-```text
-MiniSSHServer.exe [-port 58022] [-user xxx] [-pass xxx] [-autostart]
-```
+1. 从 [Releases](https://github.com/jiqing112/minissh-gui-go/releases/latest) 下载 `MiniSSHServer.exe`（单文件）
+2. 运行——首次启动自动生成随机账号密码并监听 `58022`
+3. 用 config.ini / GUI 调整配置，把地址端口账号交给你的 Agent
 
 ## 从源码构建
 
-要求 Go 1.21+（开发时使用 1.26），Windows 环境，**无需 CGO / MinGW**：
+Go 1.21+，Windows，无需 CGO：
 
 ```bash
 git clone https://github.com/jiqing112/minissh-gui-go.git
 cd minissh-gui-go
-set CGO_ENABLED=0
 go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
 ```
 
-推送到 `v*` 标签时，GitHub Actions 会自动构建并通过 [Release](https://github.com/jiqing112/minissh-gui-go/releases) 发布带签名的 zip 包，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
+推 `v*` 标签 → GitHub Actions 自动构建并发布 Release。
 
 ## 安全须知
 
-- 登录密码与 Windows 账号无关，仅用于本服务；`mini_ssh_config.ini` 中**明文**保存密码与配置，请妥善保管该文件
-- 生产环境建议：改掉自动生成的密码、限制监听网卡、置于防火墙/VPN 之后
-- 远程命令以运行本程序的账号身份执行——用 `start.bat` / 管理员勾选启动时，远程命令即拥有管理员权限
-- 主机密钥 `mini_ssh_host_key.pem` 请勿删除：删除后重新生成会导致客户端提示"主机密钥已变更"
-
-## 常见问题
-
-| 现象 | 处理 |
-| --- | --- |
-| 客户端连接被立即断开 | 确认端口未被其他进程占用；部分魔改/精简系统会对 `sshd.exe` 等进程的入站连接做拦截，本程序不受影响 |
-| 连接超时 | 检查 Windows 防火墙入站规则与网络可达性 |
-| 想开机自启 | 将程序快捷方式放入 `shell:startup`，或用计划任务 |
+- `mini_ssh_config.ini` 明文保存密码；`mini_ssh_host_key.pem` 是服务身份密钥，勿删
+- 管理员模式下的远程命令 = 管理员权限，密码即控制权，用强密码并限制暴露面
+- 建议置于防火墙/VPN/隧道（frp、Tailscale）之后，勿将 58022 裸暴露公网
 
 ## License
 
