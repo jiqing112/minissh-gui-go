@@ -5,8 +5,8 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/jiqing112/minissh-gui-go-fyne/actions/workflows/build.yml"><img src="https://github.com/jiqing112/minissh-gui-go-fyne/actions/workflows/build.yml/badge.svg" alt="Build"></a>
-  <a href="https://github.com/jiqing112/minissh-gui-go-fyne/releases/latest"><img src="https://img.shields.io/github/v/release/jiqing112/minissh-gui-go-fyne?include_prereleases" alt="Release"></a>
+  <a href="https://github.com/jiqing112/minissh-gui-go/actions/workflows/build.yml"><img src="https://github.com/jiqing112/minissh-gui-go/actions/workflows/build.yml/badge.svg" alt="Build"></a>
+  <a href="https://github.com/jiqing112/minissh-gui-go/releases/latest"><img src="https://img.shields.io/github/v/release/jiqing112/minissh-gui-go?include_prereleases" alt="Release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%2F11-blue" alt="Platform">
   <img src="https://img.shields.io/badge/CGO-disabled-success" alt="CGO">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-green" alt="License"></a>
@@ -39,7 +39,7 @@
 
 ## 快速开始
 
-1. 从 [Releases](https://github.com/jiqing112/minissh-gui-go-fyne/releases/latest) 下载 `MiniSSHServer.exe`（单文件，约 8 MB）
+1. 从 [Releases](https://github.com/jiqing112/minissh-gui-go/releases/latest) 下载 `MiniSSHServer.exe`（单文件，约 8 MB）
 2. 双击运行——首次启动会自动生成随机账号密码并开始监听（默认端口 `58022`）
 3. 在另一台机器上连接：
 
@@ -96,13 +96,13 @@ MiniSSHServer.exe [-port 58022] [-user xxx] [-pass xxx] [-autostart]
 要求 Go 1.21+（开发时使用 1.26），Windows 环境，**无需 CGO / MinGW**：
 
 ```bash
-git clone https://github.com/jiqing112/minissh-gui-go-fyne.git
-cd minissh-gui-go-fyne
+git clone https://github.com/jiqing112/minissh-gui-go.git
+cd minissh-gui-go
 set CGO_ENABLED=0
 go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
 ```
 
-推送到 `v*` 标签时，GitHub Actions 会自动构建并通过 [Release](https://github.com/jiqing112/minissh-gui-go-fyne/releases) 发布带签名的 zip 包，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
+推送到 `v*` 标签时，GitHub Actions 会自动构建并通过 [Release](https://github.com/jiqing112/minissh-gui-go/releases) 发布带签名的 zip 包，见 [.github/workflows/release.yml](.github/workflows/release.yml)。
 
 ## 安全须知
 

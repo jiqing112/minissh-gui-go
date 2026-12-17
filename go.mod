@@ -1,4 +1,4 @@
-module github.com/jiqing112/minissh-gui-go-fyne
+module github.com/jiqing112/minissh-gui-go
 
 go 1.26.0
 
