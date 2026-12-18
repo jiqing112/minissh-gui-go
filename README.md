@@ -58,7 +58,7 @@
 
 1. **exec 命令里不要出现双引号 `"`。** 它们不会按你预期的方式到达 PowerShell 或 cmd，最坏的情况是命令被当成字符串原样打印、退出码还是 0。PowerShell 字符串用单引号。
 2. **复杂脚本一律 base64 投递**（`-EncodedCommand` 或「一行式」），不要在引号转义上浪费时间。
-3. **退出码只信显式的 `exit N`，结果用标记行从 stdout 里取。** stderr 可能是 CLIXML 或模块加载进度；部分机器的 stdout 开头还会多一段 PSReadLine 警告。
+3. **退出码只信显式的 `exit N`，结果用标记行从 stdout 里取。** stderr 可能是 CLIXML 或模块加载进度，不要拿它做判断。
 
 ### 最小连接片段（下文所有示例都基于它）
 
@@ -93,6 +93,8 @@ ssh-keyscan -p 58022 10.0.0.5 2>/dev/null | ssh-keygen -lf -
 
 没有 plink 时把 `plink -batch -hostkey … -P … -l … -pw …` 换成 `ssh -p "$MSH_PORT" -i key "$MSH_USER@$MSH_HOST"` 即可（OpenSSH 的密码登录需要 TTY，Agent 请先按 [五.4](#五奇技淫巧) 配好公钥）。
 
+`msh` 会把调用方的 stdin 传给远程命令。如果调用方的 stdin 不会结束（某些 Agent 框架的子进程管道），命令跑完客户端也不会返回——这时写成 `msh … < /dev/null`。
+
 ---
 
 ## 二、能力矩阵
@@ -102,13 +104,13 @@ ssh-keyscan -p 58022 10.0.0.5 2>/dev/null | ssh-keygen -lf -
 | exec（单命令，无 PTY） | ✅ | stdout / stderr 分流，退出码原样回传 |
 | 无 PTY shell（stdin 脚本） | ✅ | 服务端用 PowerShell 读 stdin 执行，见 [三](#三三种执行通道) |
 | SFTP 子系统 | ✅ | 同端口同账号；WinSCP、psftp、sftp、paramiko、Go `pkg/sftp` 都能连 |
-| 交互终端（PTY） | ✅ | ConPTY + cmd，UTF-8，终端尺寸实时跟随；退出码非 0 一律折叠成 1 |
+| 交互终端（PTY） | ✅ | ConPTY + cmd，UTF-8，终端尺寸实时跟随，退出码原样回传 |
 | 密码 + 公钥认证 | ✅ | `mini_ssh_authorized_keys` 改完即时生效，无需重启 |
 | 并发 | ✅ | 多连接、单连接多会话互不阻塞 |
 | 端口转发 `-L` / `-R` / `-D` | ❌ | `direct-tcpip` 通道直接被拒绝 |
-| `scp`（OpenSSH ≥ 9，SFTP 模式） | ⚠️ | 文件传得成功，但**退出码恒为 1**，见坑表 |
+| `scp`（OpenSSH ≥ 9，SFTP 模式） | ✅ | 走 SFTP，退出码正常 |
 | 旧版 scp 协议（`scp -O`） | ❌ | 服务端没有 `scp.exe` |
-| exec 命令读取 stdin | ❌ | 子进程的 stdin 被接到 NUL |
+| exec 命令读取 stdin | ✅ | stdin 原样转发给命令，直到客户端发来 EOF |
 | 信号（Ctrl-C）、`SendEnv` | ❌ | 被静默忽略 |
 | Agent 转发 / X11 | ❌ | |
 | 多用户 | ❌ | 全局只有一个账号 |
@@ -122,10 +124,10 @@ ssh-keyscan -p 58022 10.0.0.5 2>/dev/null | ssh-keygen -lf -
 | | **exec** | **stdin 脚本** | **交互终端** |
 | --- | --- | --- | --- |
 | 触发方式 | 带命令：`ssh host "cmd"` | 不带命令且不申请 PTY：`ssh -T host`、`plink -T host` | 申请了 PTY：`ssh -t`、`plink host`（不带 `-T`）、paramiko `invoke_shell()` |
-| 服务端执行 | `cmd /C <命令>` | `powershell -NoProfile -Command -` 读 stdin | ConPTY：`chcp 65001` + `cmd /K` |
-| stdin | ❌ 不转发 | ✅ stdin 就是脚本 | ✅ |
+| 服务端执行 | `cmd /C <命令>` | `powershell -NoProfile -NonInteractive -Command -` 读 stdin | ConPTY：`chcp 65001` + `cmd /K` |
+| stdin | ✅ 转发给命令 | ✅ stdin 就是脚本 | ✅ |
 | stdout / stderr | 分流 | 分流 | 合并 |
-| 退出码 | 远程进程的真实退出码 | 只有显式 `exit N` 才可信，否则恒为 0 | 0 或 1 |
+| 退出码 | 远程进程的真实退出码 | 只有显式 `exit N` 才可信，否则恒为 0 | 远程进程的真实退出码 |
 | 输出编码 | OEM 代码页（GBK） | OEM 代码页（GBK） | UTF-8 |
 | 长度上限 | 约 8000 字符（cmd.exe 的限制） | 无（实测单行 400 KB） | — |
 
@@ -136,6 +138,7 @@ ssh-keyscan -p 58022 10.0.0.5 2>/dev/null | ssh-keygen -lf -
 - 命令串交给 `cmd /C`，再由 cmd 启动真正的程序。**内层双引号会变成字面量**——`powershell -Command "Get-Date"` 到达 PowerShell 时带着引号，被当成字符串打印出来。正确写法是去掉双引号、PowerShell 字符串改单引号。
 - cmd 的 `|`、`&`、`<`、`>` 会被 cmd 自己解释；确实需要给 PowerShell 传管道时用 `^|` 转义。
 - 超过约 8191 字符：cmd 报「命令行太长。」，**退出码仍是 0**。
+- stdin 会原样转发给命令。命令如果读 stdin，会一直等到客户端发来 EOF：OpenSSH / plink 在本地 stdin 结束时发送，paramiko 需要你调用 `shutdown_write()`。
 
 ```bash
 # ✅ 单行、无双引号
@@ -149,7 +152,7 @@ msh 'powershell -NoProfile -Command "Get-Date -Format s"'
 
 ### 3.2 stdin 脚本
 
-不带命令、不申请 PTY 时，服务端启动 `powershell -NoProfile -Command -`，把 stdin 的内容当脚本。它是本工具最有价值的通道，但**原生语义是逐行独立执行**：
+不带命令、不申请 PTY 时，服务端启动 `powershell -NoProfile -NonInteractive -Command -`，把 stdin 的内容当脚本。exec 通道也转发 stdin，所以 `ssh host "powershell -NoProfile -NonInteractive -Command -" < a.ps1` 同样能用，语义完全一样。它是本工具最有价值的通道，但**原生语义是逐行独立执行**：
 
 - 每个顶层语句必须**单独占一整行**。一旦出现跨行的代码块（多行 `ForEach-Object {`、多行 `try {`、多行 `if {`），脚本从那一行起**静默丢弃，退出码 0**。
 - 某一行出错不会中断后面的行，退出码也不会变。
@@ -167,7 +170,7 @@ ssh -t -p 58022 user@host            # 进入 cmd，提示符后输入 exit 断�
 
 - 中文输出正常（UTF-8），输入回显由 Windows 控制台负责。
 - 用脚本喂按键时**换行必须是 `\r\n`**（只有 `\n` 的行会被丢弃）。
-- 退出码只有 0 / 1：`ssh -tt host "cmd /C exit 3"` 返回 1。要拿真实退出码就别加 `-t`。
+- 退出码原样回传（v1.2.4 及更早会折叠成 0 / 1，见[版本差异](#版本差异)）。
 - plink **不带命令时默认申请 PTY**（即使 stdin 是文件），所以走 stdin 脚本通道时必须加 `-T`。
 
 ---
@@ -229,7 +232,7 @@ printf '%s\n' "\$ErrorActionPreference='Stop'; try { Invoke-Expression ([Text.En
 | 正常跑完 | 退出码 0 |
 | 外部 exe 返回非 0（如 `schtasks` 拒绝访问） | **不算错误**，需自己检查 `$LASTEXITCODE` |
 
-- stdout 前面可能多出两行「PowerShell 检测到你可能正在使用屏幕阅读器…」的警告（取决于目标机器）。要解析输出时，让脚本用标记行包住结果：
+- 要解析输出时，让脚本用标记行包住结果，只取标记之间的内容：
 
 ```powershell
 '<<<BEGIN>>>'
@@ -394,27 +397,29 @@ GUI「日志」栏会实时显示登录、每条执行过的命令和 SFTP 会�
 | # | 现象 | 原因 | 对策 |
 | --- | --- | --- | --- |
 | 1 | `powershell -Command "…"` 只把命令原样打印一遍，exit=0 | 内层双引号经 `cmd /C` 后变成字面量 | 去掉双引号，PowerShell 字符串用单引号；或改走 base64 |
-| 2 | `ssh host "powershell -Command -" < a.ps1` 什么都没执行 | exec 通道不转发 stdin（接的是 NUL） | 用不带命令的会话 + 一行式 |
-| 3 | `ssh -T host < a.ps1`：多行代码块之后的内容全没跑，exit=0 | stdin 脚本通道逐行执行，跨行语句不完整 | 一行式；或保证每个顶层语句独占一行 |
-| 4 | 脚本明明出错了，退出码还是 0 | PowerShell 的非终止错误不改退出码；stdin 通道出错也不中断 | 用一行式的 try/catch 包装，或脚本里显式 `exit` |
-| 5 | `catch { Write-Error $_; exit 1 }` 里 `exit` 没执行 | `Stop` 模式下 `Write-Error` 自己又抛错 | catch 里改用 `[Console]::Error.WriteLine()` |
-| 6 | 中文乱码 | 输出默认 GBK；无 BOM 的 .ps1 按 GBK 读；stdin 脚本按 GBK 解码 | [五.7](#7-中文输出三招)；.ps1 存成带 BOM 的 UTF-8；stdin 只走一行式 |
-| 7 | stderr 是一大段 `#< CLIXML …` | PowerShell 在非控制台环境把错误序列化成 XML | 只解析 stdout；报错自己输出 |
-| 8 | stdout 开头多了两行「屏幕阅读器 / PSReadLine」警告 | 部分机器的辅助功能标志触发 | 用标记行包裹结果再提取 |
-| 9 | `scp` 文件传成功但退出码为 1 | SFTP 会话结束时服务端未回传 exit-status，scp 记为 `Exit status -1` | 用 `sftp`、psftp 或 paramiko；shell 脚本里不要用 scp 的退出码判断成败 |
-| 10 | SFTP 里 `cd C:/Windows` 报 `stat remote: Failure` | 不以 `/` 开头的路径被当成相对路径 | 绝对路径一律写 `/C:/Windows` |
-| 11 | psftp / plink 第一次连接永久卡住 | 在交互式等待「是否信任此主机密钥」 | 永远带 `-batch` 和 `-hostkey <指纹>` |
-| 12 | plink 把脚本「敲」进了 cmd，还丢了换行 | plink 不带命令时默认申请 PTY | stdin 通道必须 `plink -T` |
-| 13 | `ssh -tt` 下 `exit 3` 返回 1 | PTY 通道的退出码只有 0 / 1 | 需要真实退出码就不要 `-t` |
-| 14 | 断开连接后远程命令还在跑 | 设计如此，且无法发信号取消 | 长任务先分离再轮询；每条命令自己加超时 |
-| 15 | `--port=2222` 不生效，仍在用 ini 里的端口 | 参数识别只认单横线，双横线会被 ini 覆盖 | 写 `-port=2222` |
-| 16 | 临时用 `-port` 改了端口，之后一直是这个端口 | 启动参数会被写回 ini | 改完记得改回去，或直接改 ini |
-| 17 | 远程改了 ini 却不生效，甚至被改回去 | ini 只在进程启动时读取；界面保存时会用界面值覆盖 | 用 [五.3](#3-远程改配置并自重启换端口--换密码--升级-exe-而不失联) 的方式重启 |
-| 18 | 非管理员会话里 `schtasks /SC ONLOGON` 报「拒绝访问」 | 创建登录触发任务需要管理员 | 用 HKCU Run 键或启动文件夹，见 [八.3](#3-开机自启) |
-| 19 | `timeout /t 10` 瞬间返回 | stdin 被重定向时它直接退出 | `ping -n 11 127.0.0.1 >nul` 或 `Start-Sleep 10` |
-| 20 | `findstr /C:"a b"` 之类带引号的参数匹配不到 | 同 #1，引号成了字面量 | 搜索词不含空格时不要加引号；或改用 PowerShell `Select-String` |
-| 21 | 换端口后 OpenSSH 报 `Host key verification failed` | known_hosts 按 `[主机]:端口` 记录 | 新端口重新信任一次，或 `-o StrictHostKeyChecking=accept-new` |
-| 22 | 命令超过 ~8191 字符，输出「命令行太长。」且 exit=0 | cmd.exe 的单行上限 | 一行式 / SFTP |
+| 2 | `ssh -T host < a.ps1`：多行代码块之后的内容全没跑，exit=0 | stdin 脚本通道逐行执行，跨行语句不完整 | 一行式；或保证每个顶层语句独占一行 |
+| 3 | 脚本明明出错了，退出码还是 0 | PowerShell 的非终止错误不改退出码；stdin 通道出错也不中断 | 用一行式的 try/catch 包装，或脚本里显式 `exit` |
+| 4 | `catch { Write-Error $_; exit 1 }` 里 `exit` 没执行 | `Stop` 模式下 `Write-Error` 自己又抛错 | catch 里改用 `[Console]::Error.WriteLine()` |
+| 5 | 中文乱码 | 输出默认 GBK；无 BOM 的 .ps1 按 GBK 读；stdin 脚本按 GBK 解码 | [五.7](#7-中文输出三招)；.ps1 存成带 BOM 的 UTF-8；stdin 只走一行式 |
+| 6 | stderr 是一大段 `#< CLIXML …` | PowerShell 在非控制台环境把错误序列化成 XML | 只解析 stdout；报错自己输出 |
+| 7 | 读 stdin 的命令（`findstr x`、`more`、`set /p`）卡住不返回 | exec 把 stdin 转发给命令，客户端不发 EOF 它就一直等 | OpenSSH / plink 把本地 stdin 接 `< /dev/null`；paramiko 调用后立刻 `shutdown_write()` |
+| 8 | 远程命令早已结束，ssh / plink 却迟迟不退出 | SSH 客户端会等本地 stdin 关闭，与服务端无关 | 同上；Python 里用 `subprocess.run(..., stdin=subprocess.DEVNULL)` |
+| 9 | SFTP 里 `cd C:/Windows` 报 `stat remote: Failure` | 不以 `/` 开头的路径被当成相对路径 | 绝对路径一律写 `/C:/Windows` |
+| 10 | psftp / plink 第一次连接永久卡住 | 在交互式等待「是否信任此主机密钥」 | 永远带 `-batch` 和 `-hostkey <指纹>` |
+| 11 | plink 把脚本「敲」进了 cmd，还丢了换行 | plink 不带命令时默认申请 PTY | stdin 通道必须 `plink -T` |
+| 12 | 断开连接后远程命令还在跑 | 设计如此，且无法发信号取消 | 长任务先分离再轮询；每条命令自己加超时 |
+| 13 | 临时用 `-port` 改了端口，之后一直是这个端口 | 启动参数会被写回 ini | 改完记得改回去，或直接改 ini |
+| 14 | 远程改了 ini 却不生效，甚至被改回去 | ini 只在进程启动时读取；界面保存时会用界面值覆盖 | 用 [五.3](#3-远程改配置并自重启换端口--换密码--升级-exe-而不失联) 的方式重启 |
+| 15 | 非管理员会话里 `schtasks /SC ONLOGON` 报「拒绝访问」 | 创建登录触发任务需要管理员 | 用 HKCU Run 键或启动文件夹，见 [八.3](#3-开机自启) |
+| 16 | `timeout /t 10` 瞬间返回 | stdin 被重定向时它直接退出 | `ping -n 11 127.0.0.1 >nul` 或 `Start-Sleep 10` |
+| 17 | `findstr /C:"a b"` 之类带引号的参数匹配不到 | 同 #1，引号成了字面量 | 搜索词不含空格时不要加引号；或改用 PowerShell `Select-String` |
+| 18 | `dir C:/Windows` 报 `Parameter format not correct` | cmd 自带工具不认正斜杠路径 | cmd 工具的路径用反斜杠；PowerShell 两种都认 |
+| 19 | 换端口后 OpenSSH 报 `Host key verification failed` | known_hosts 按 `[主机]:端口` 记录 | 新端口重新信任一次，或 `-o StrictHostKeyChecking=accept-new` |
+| 20 | 命令超过 ~8191 字符，输出「命令行太长。」且 exit=0 | cmd.exe 的单行上限 | 一行式 / SFTP |
+
+### 版本差异
+
+目标机器上如果是 **v1.2.4 及更早的 exe**，下面这些老行为仍然存在（升级到 v1.2.5 即消失）：`scp` 传得成功但退出码为 1；`--port` 双横线参数被 ini 覆盖；exec 不转发 stdin；`ssh -tt` 下非 0 退出码一律变成 1；stdin 脚本通道的 stdout 开头可能多一段 PSReadLine 警告。exe 没有版本号可查，用行为探测最省事：`ssh -tt host "cmd /C exit 3"` 返回 3 就是新版。
 
 ---
 
@@ -441,13 +446,13 @@ admin=0                     ; 1 = 启动时请求管理员权限
 - `autostart=0` 时打开程序不会监听，需点「启动服务」或用 `-autostart` 参数。
 - `admin=1`：启动时若未提权，会通过 UAC 重新拉起自己。机器旁没人点「是」时会回退为普通权限继续运行；命令是否真的带管理员权限请用 [五.8](#8-一句话判断远程会话是不是管理员) 判断。
 
-启动参数（**只认单横线**）：
+启动参数：
 
 ```text
 MiniSSHServer.exe -port 2222 -user NAME -pass PW -autostart
 ```
 
-参数优先于 ini，但会被写回 ini。全部可省略；首次运行不带任何参数即可。
+参数优先于 ini，但会被写回 ini（`-port` 与 `--port` 两种写法都认）。全部可省略；首次运行不带任何参数即可。
 
 ---
 
@@ -518,8 +523,9 @@ Set-Content -Path (Join-Path ([Environment]::GetFolderPath('Startup')) 'MiniSSH.
 ### plink / psftp（命令行）
 
 ```bash
-plink -batch -hostkey "$MSH_FP" -P 58022 -l minissh-pc001 -pw PASS 10.0.0.5 "hostname"
+plink -batch -hostkey "$MSH_FP" -P 58022 -l minissh-pc001 -pw PASS 10.0.0.5 "hostname" < /dev/null
 # -batch：不弹任何交互提示；-hostkey：固定指纹，不匹配立即失败（退出码 1）而不是卡住
+# < /dev/null：不让调用方的 stdin 卡住客户端（见坑表）
 ```
 
 ```bash
@@ -565,6 +571,7 @@ class MiniSSH:
     def exec(self, command, timeout=60):
         """exec 通道：单命令。返回 (stdout: bytes, stderr: str, exit_code)。命令里不要有双引号。"""
         _, out, err = self.c.exec_command(command, timeout=timeout)
+        out.channel.shutdown_write()   # 关闭 stdin：exec 会把 stdin 转发给命令，不关的话读 stdin 的命令会一直等
         o, e = out.read(), err.read()
         return o, e.decode('utf-8', 'replace'), out.channel.recv_exit_status()
 

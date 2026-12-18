@@ -189,8 +189,12 @@ func b2i(b bool) int {
 }
 
 func flagPassed(names ...string) bool {
+	// Go 的 flag 包同时接受 -port 和 --port (可带 =值), 两种写法都算显式传了参数
+	trim := func(s string) string { return strings.TrimLeft(s, "-") }
 	for _, a := range os.Args[1:] {
+		a = trim(a)
 		for _, n := range names {
+			n = trim(n)
 			if a == n || strings.HasPrefix(a, n+"=") {
 				return true
 			}
@@ -518,11 +522,18 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			srv, err := sftp.NewServer(ch)
 			if err != nil {
 				logf("SFTP 初始化失败: %v", err)
+				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
 				return
 			}
-			if err := srv.Serve(); err != nil && err != io.EOF {
-				logf("SFTP 结束: %v", err)
+			serveErr := srv.Serve()
+			// 正常结束也必须回传 exit-status: scp(SFTP 模式)等客户端收不到它会把成功当成失败。
+			// 必须发在 srv.Close() 之前 —— 它会连底层 SSH 通道一起关掉。
+			status := uint32(0)
+			if serveErr != nil && serveErr != io.EOF {
+				logf("SFTP 结束: %v", serveErr)
+				status = 1
 			}
+			ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{status}))
 			srv.Close()
 			return
 		case "env":
@@ -620,30 +631,61 @@ func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
 	exitCode, werr := cpt.Wait(context.Background())
 	ctx.setResize(nil)
 
-	code := uint32(0)
-	if werr != nil || exitCode != 0 {
+	// 真实退出码原样回传, 与 exec 通道一致; 等待本身出错才记为 1
+	code := exitCode
+	if werr != nil {
 		code = 1
 	}
 	ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
 }
 
+// sshStdinPipe 把 SSH 通道的读端接到子进程的 stdin, 返回给子进程用的读端和启动后要调用的清理函数。
+// 不直接写 cmd.Stdin = ch: 那样 cmd.Wait 会一直等到客户端发来 EOF,
+// 远程命令明明已经退出, exit-status 却发不出去。
+func sshStdinPipe(ch ssh.Channel) (*os.File, func()) {
+	pr, pw, err := os.Pipe()
+	if err != nil {
+		return nil, func() {}
+	}
+	go func() {
+		defer pw.Close()
+		_, _ = io.Copy(pw, ch)
+	}()
+	// 父进程启动子进程后必须关掉读端: 子进程退出后, 拷贝协程的写入才会收到断管而退出
+	return pr, func() { _ = pr.Close() }
+}
+
 func runExec(ch ssh.Channel, command string) {
 	cmd := exec.Command("cmd", "/C", command)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	stdin, closeStdin := sshStdinPipe(ch)
+	cmd.Stdin = stdin
 	cmd.Stdout = ch
 	cmd.Stderr = ch.Stderr()
-	err := cmd.Run()
-	sendExitStatus(ch, err)
+	err := cmd.Start()
+	closeStdin()
+	if err != nil {
+		sendExitStatus(ch, err)
+		return
+	}
+	sendExitStatus(ch, cmd.Wait())
 }
 
 func runShell(ch ssh.Channel) {
-	cmd := exec.Command("powershell", "-NoProfile", "-Command", "-")
+	// -NonInteractive: stdin 是脚本不是人在敲, 顺便压掉部分机器上的 PSReadLine "屏幕阅读器" 提示
+	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", "-")
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
-	cmd.Stdin = ch
+	stdin, closeStdin := sshStdinPipe(ch)
+	cmd.Stdin = stdin
 	cmd.Stdout = ch
 	cmd.Stderr = ch.Stderr()
-	err := cmd.Run()
-	sendExitStatus(ch, err)
+	err := cmd.Start()
+	closeStdin()
+	if err != nil {
+		sendExitStatus(ch, err)
+		return
+	}
+	sendExitStatus(ch, cmd.Wait())
 }
 
 // ---- gui ----
