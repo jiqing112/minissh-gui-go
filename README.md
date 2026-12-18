@@ -14,7 +14,7 @@
 
 **给 AI Agent 和自动化脚本用的 Windows SSH / SFTP 运维通道。**
 
-把单个 `MiniSSHServer.exe`（8.8 MB，零依赖，免安装）放到任意 Windows 机器上运行，AI 或脚本就能通过标准 SSH 协议在那台机器上执行命令、跑 PowerShell、传文件，并按退出码判断结果。交互式登录不是设计目标——AI 的标准用法是「一次连接、执行一段脚本、拿 stdout 和退出码、断开」。
+把单个 `MiniSSHServer.exe`（8.8 MB，零依赖，免安装）放到任意 Windows 机器上运行，AI 或脚本就能通过标准 SSH 协议在那台机器上执行命令、跑 PowerShell、传文件，并按退出码判断结果。
 
 > GUI：[lxn/walk](https://github.com/lxn/walk)（纯 Go Win32，无 CGO）；
 > SSH/SFTP：[golang.org/x/crypto](https://github.com/golang.org/x/crypto) 与 [pkg/sftp](https://github.com/pkg/sftp)。
@@ -22,6 +22,12 @@
 | 运行中 | 已停止 |
 | --- | --- |
 | <img src="screenshots/gui-running.png" alt="运行中"> | <img src="screenshots/gui-stopped.png" alt="已停止"> |
+
+## 定位说明：这是给 AI 用的，不是给人用的
+
+交互式登录体验**有意不做重点**。AI Agent 的标准用法是 exec 模式：每次连接执行一条命令、拿输出和退出码、断开——稳定、可解析、无状态残留。
+
+附带交互 shell（默认 cmd，回显与提示符由 Windows 控制台保证；可随时输入 `powershell` 进入 PowerShell）：中文输出为 UTF-8，**客户端会话编码需设置为 UTF-8** 否则中文乱码。终端 shell 集成探测（UniTerm/WindTerm 的 `__UNITERM` 类探测）会被静默吸收。它的编码、回显和退出码语义见 [3.3](#33-交互终端)。
 
 **本文的服务端行为和脚本投递技巧，都在 Windows 10 + Windows PowerShell 5.1 上用 OpenSSH 10、plink 0.85、paramiko 5.1 实测过**（仅 [八.2](#2-让远端连得到) 的防火墙 / 跳板命令属标准写法，未逐条实跑）。照抄即可，不需要再摸索。
 
