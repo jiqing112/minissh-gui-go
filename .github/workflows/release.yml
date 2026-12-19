@@ -20,6 +20,12 @@ jobs:
         with:
           go-version: '1.26'
 
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test
+        run: go test ./...
+
       - name: Build
         run: go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
 
