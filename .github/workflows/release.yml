@@ -35,9 +35,10 @@ jobs:
         run: |
           $zip = "MiniSSHServer-${{ github.ref_name }}-windows-amd64.zip"
           Compress-Archive -Path MiniSSHServer.exe -DestinationPath $zip
-          # 校验和跟压缩包一起发布; 发布件没有签名, 下载的人至少能核对拿到的文件没有损坏或被替换
+          # 校验和跟压缩包一起发布; 发布件没有签名, 下载的人至少能核对拿到的文件没有损坏或被替换。
+          # 用 WriteAllText 原样写入, 行尾保持 LF: Set-Content 写的是 CRLF, sha256sum -c 会把 \r 当成文件名的一部分
           $hash = (Get-FileHash -Algorithm SHA256 $zip).Hash.ToLower()
-          "$hash  $zip" | Set-Content -Encoding ascii "$zip.sha256"
+          [IO.File]::WriteAllText("$zip.sha256", "$hash  $zip`n")
 
       - name: Publish release
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
