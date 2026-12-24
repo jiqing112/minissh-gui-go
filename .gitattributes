@@ -1,0 +1,7 @@
+# 文本文件一律用 LF 检出。Windows 上 git 默认的 core.autocrlf=true 会检出成 CRLF,
+# 那样 gofmt -l 会把每个源文件都列出来, gofmt / go vet 的结果就随检出方式而变。
+* text=auto eol=lf
+
+*.png binary
+*.ico binary
+*.syso binary

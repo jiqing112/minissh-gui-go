@@ -54,14 +54,16 @@
 | 工作目录 | 启动 exe 时的当前目录（双击启动 = exe 所在目录）。**一律用绝对路径** |
 | 环境变量 / PATH | 继承自启动 exe 的那个进程 |
 | 输出编码 | exec = 系统 OEM 代码页（中文 Windows 是 GBK）；脚本通道 = UTF-8（PowerShell 自己的报错是英文）；交互终端 = UTF-8 |
-| 登录保护 | 同一来源 IP 连续 **5** 次密码错误后锁定 **60** 秒（界面「登录保护」或 ini 的 `maxfail` / `locktime`，次数填 0 = 不限制）；只管密码，公钥登录不受影响 |
-| 调试日志 | `%TEMP%\minissh_debug.log`（不含密码）；GUI 的「日志」栏会显示每次登录、密码错误 / 锁定、每条被执行的命令 |
+| 登录保护 | 同一来源 IP 连续 **5** 次密码错误后锁定 **60** 秒（界面「登录保护」或 ini 的 `maxfail` / `locktime`，次数填 0 = 不限制）；只管密码，公钥登录不受影响（未授权的公钥每次失败拖慢 0.25 秒，不计数）。IPv6 按整个 /64 算一个来源 |
+| 调试日志 | `%TEMP%\minissh_debug.log`（不含密码）；GUI 的「日志」栏会显示每次登录、密码错误 / 锁定、每条被执行的命令。界面日志只保留最近约 64 KB，更早的自动丢弃 |
+| 「停止服务」 | 断开所有已登录的连接和会话。exec 启动的进程照常继续跑（见 [五.2](#2-长任务客户端断开不会杀远程进程)），交互终端里的程序随终端一起结束 |
 
-### 三条黄金法则
+### 四条黄金法则
 
 1. **exec 命令就是一行 cmd 命令行。** 照 cmd 窗口里的写法写：双引号照常，`|`、`&`、`>` 由 cmd 解释。不能有换行——多行的东西走脚本通道。
 2. **多行脚本走脚本通道：`ssh -T 主机 < a.ps1`。** 服务端把它当一个完整的 PowerShell 脚本执行，不用 base64、不用管引号。（服务器还是 v1.2.5 及更早时才用 base64 一行式。）
 3. **退出码直接信，结果用标记行从 stdout 里取。** 脚本通道和 exec 的退出码都准（脚本出错返回 1）；exec / `-EncodedCommand` 里 PowerShell 自己写的 stderr 可能是 CLIXML 或模块加载进度，不要拿它做判断。
+4. **给远程程序送数据（JSON、配置、带中文或引号的内容）走文件和 stdin，不要拼进参数。** SFTP 把文件传上去，exec 里 `"程序路径" 参数 < "文件"`；在 PowerShell 脚本里用管道。参数只放短而简单的东西。做法和原因见 [五.11](#11-给远程程序传参数和数据)。
 
 ### 最小连接片段（下文所有示例都基于它）
 
@@ -106,17 +108,18 @@ msh "cmd /C echo v"       # 输出 v   = v1.3.0 及以后；输出 v"（多一�
 
 | 能力 | 状态 | 说明 |
 | --- | :-: | --- |
-| exec（单命令，无 PTY） | ✅ | stdout / stderr 分流，退出码原样回传；命令里的双引号、结尾反斜杠都按 cmd 的原样生效 |
+| exec（单命令，无 PTY） | ✅ | stdout / stderr 分流，退出码原样回传；命令里的双引号、结尾反斜杠、带空格的路径、`\"` 转义的参数都按 cmd 的原样生效 |
 | 脚本通道（无 PTY shell，或命令 `minissh-script`） | ✅ | 把 stdin 当一个完整的 PowerShell 脚本执行：多行、中文、`exit N`、报错返回 1，见 [三](#三三种执行通道) |
 | SFTP 子系统 | ✅ | 同端口同账号；WinSCP、psftp、sftp、paramiko、Go `pkg/sftp` 都能连 |
 | 交互终端（PTY） | ✅ | ConPTY + cmd，UTF-8，终端尺寸实时跟随，退出码原样回传 |
 | 密码 + 公钥认证 | ✅ | `mini_ssh_authorized_keys` 改完即时生效，无需重启 |
 | 登录保护 | ✅ | 同一来源连续密码错误达到次数后锁定一段时间，见 [七](#七文件配置与启动参数)；公钥登录不受影响 |
 | 并发 | ✅ | 多连接、单连接多会话互不阻塞 |
+| 未认证连接的限制 | — | 握手最多 2 分钟（同 OpenSSH 的 `LoginGraceTime`），同时进行的握手最多 64 个，超出的新连接直接关闭；登录以后不限时 |
 | 端口转发 `-L` / `-R` / `-D` | ❌ | `direct-tcpip` 通道直接被拒绝 |
 | `scp`（OpenSSH ≥ 9，SFTP 模式） | ✅ | 走 SFTP，退出码正常 |
 | 旧版 scp 协议（`scp -O`） | ❌ | 服务端没有 `scp.exe` |
-| exec 命令读取 stdin | ✅ | stdin 原样转发给命令，直到客户端发来 EOF |
+| exec 命令读取 stdin | ✅ | stdin 原样转发给命令，直到客户端发来 EOF；cmd 的 `<` 重定向照常，给程序送数据首选它，见 [五.11](#11-给远程程序传参数和数据) |
 | 信号（Ctrl-C）、`SendEnv` | ❌ | 被静默忽略 |
 | Agent 转发 / X11 | ❌ | |
 | 多用户 | ❌ | 全局只有一个账号 |
@@ -142,6 +145,7 @@ msh "cmd /C echo v"       # 输出 v   = v1.3.0 及以后；输出 v"（多一�
 最简单也最常用的通道。命令串**原样**交给 `cmd /C`，和在 cmd 窗口里敲的完全一致：
 
 - 双引号照常用：`powershell -Command "…"`、带空格的路径、`findstr /C:"a b"` 都正常。
+- 整条命令外面由服务端再包一层引号交给 `cmd /S /C`，所以以引号开头、引号又不止两个的命令也和 cmd 窗口里一样：直接调用路径带空格的程序、再传带引号的参数不会断。v1.3.0 的 exe 会把首尾引号剥掉，见[版本差异](#版本差异)。
 - cmd 的 `|`、`&`、`<`、`>` 会被 cmd 自己解释。要把它们原样交给 PowerShell，把整段 `-Command` 用双引号括起来，或者用 `^|` 转义。
 - 不能有换行：cmd 只会执行第一行，所以服务端直接拒绝（退出码 1，stderr 有一行说明）。多行内容走脚本通道。
 - 超过约 8191 字符：cmd 报「命令行太长。」，退出码 1。
@@ -153,6 +157,7 @@ msh 'powershell -NoProfile -Command "Get-Date -Format s"'
 msh 'powershell -NoProfile -Command "Get-PSDrive C | Select-Object Used,Free"'   # 引号里的 | 归 PowerShell
 msh 'tasklist /FI "IMAGENAME eq explorer.exe"'
 msh "cmd /C exit 3"; echo "exit=$?"          # exit=3
+msh '"C:\Program Files (x86)\MyApp\app.exe" profile save --json "{\"name\":\"NewAPI 中转站\"}"'   # 直接调用, 参数里有引号和中文
 
 # 不在引号里的 | 归 cmd；想传给 PowerShell 就转义
 msh "powershell -NoProfile -Command Get-PSDrive C ^| Select-Object Used,Free"
@@ -193,6 +198,7 @@ code = out.channel.recv_exit_status()
 - **脚本不能以 `param()` 或 `using` 语句开头**（包装代码必须排在脚本最前面），否则直接返回 1 并在 stderr 说明。要参数就把值写进脚本。
 - 脚本落在 `%TEMP%\minissh-script-*.ps1`，跑完即删。所以 `$PSScriptRoot` 是 `%TEMP%`，工作目录是服务端的启动目录——**一律用绝对路径**。
 - 输入编码自动识别：UTF-8（带不带 BOM 都行）、UTF-16（带 BOM）；其它按系统代码页（中文 Windows 是 GBK）解码。
+- 往原生程序（exe）的管道输入是**不带 BOM 的 UTF-8**：`$json | & app.exe -` 里的中文原样到达（包装里设了 `$OutputEncoding` 和 `[Console]::InputEncoding`；PowerShell 5.1 默认用 ASCII，中文会变成 `?`）。给程序传数据的完整做法见 [五.11](#11-给远程程序传参数和数据)。
 - 一次最多 32 MB；客户端发来 EOF 才开始执行。
 - 服务器是 **v1.2.5 及更早**时，这个通道是逐行执行的（跨行的代码块会被静默丢弃），改用 [4.3 的一行式](#43-一行式-stdin任意长度兼容旧版-exe)。
 
@@ -207,6 +213,9 @@ ssh -t -p 58022 user@host            # 进入 cmd，提示符后输入 exit 断�
 - 中文输出正常（UTF-8），输入回显由 Windows 控制台负责。
 - 用脚本喂按键时**换行必须是 `\r\n`**（只有 `\n` 的行会被丢弃）。
 - 退出码原样回传（v1.2.4 及更早会折叠成 0 / 1，见[版本差异](#版本差异)）。
+- 带终端的 exec（`ssh -t 主机 命令`）和 [3.1](#31-exec) 一样不能有换行：直接拒绝，退出码 1，说明写在终端输出里（v1.3.0 的 exe 只执行第一行，退出码 0）。
+- 客户端窗口大小变化时，服务端实时处理 `window-change`，终端跟着重排。
+- 客户端断开（掉线、关窗口、连接被杀）时，终端连同里面正在跑的程序一起结束（断开后最多再活约 1 秒）；断开的终端没法重新接上。
 - plink **不带命令时默认申请 PTY**（即使 stdin 是文件），所以走脚本通道时要加 `-T`，或者把命令写成 `minissh-script`。
 - exec 命令是 256 字符以内且含 `__UNITERM` 的短命令时，会被当成终端集成探测：什么都不执行，直接返回 0 并结束会话。
 
@@ -311,6 +320,8 @@ msh "powershell -NoProfile -Command (Get-FileHash '$R' -Algorithm SHA256).Hash"
 ### 2. 长任务：客户端断开不会杀远程进程
 
 exec 启动的进程**不随 SSH 会话结束而终止**（实测：客户端 4 秒被杀，远程脚本 10 秒后照常写出结果）。反过来这也意味着你没法通过断连来取消它。长任务的标准做法是分离执行 + 轮询：
+
+> 这一条只针对 exec 通道。交互终端（[3.3](#33-交互终端)）里的程序会随终端一起结束，点「停止服务」也会断开所有连接。
 
 ```powershell
 # job.ps1 —— 用 mshps 投递。Start-Process 拉起的进程拥有独立的生命周期
@@ -428,6 +439,8 @@ Release 资产名带版本号（`MiniSSHServer-v1.3.0-windows-amd64.zip`），�
 ```bash
 TAG=$(curl -sI https://github.com/jiqing112/minissh-gui-go/releases/latest | grep -i '^location:' | sed 's#.*/tag/##' | tr -d '\r\n')
 curl -L -o MiniSSHServer.zip "https://github.com/jiqing112/minissh-gui-go/releases/download/$TAG/MiniSSHServer-$TAG-windows-amd64.zip"
+# 发布件没有签名。用当前工作流发布的版本旁边有一个 .zip.sha256 (格式同 sha256sum), v1.3.0 及更早的发布没有这个文件
+curl -L -o MiniSSHServer.zip.sha256 "https://github.com/jiqing112/minissh-gui-go/releases/download/$TAG/MiniSSHServer-$TAG-windows-amd64.zip.sha256" && sha256sum -c MiniSSHServer.zip.sha256
 ```
 
 ### 10. 排障入口
@@ -437,6 +450,63 @@ msh "type %TEMP%\minissh_debug.log"       # 启动参数、读了哪份配置、
 ```
 
 GUI「日志」栏会实时显示登录、密码错误与锁定（`…连续密码错误达到 5 次，锁定 60 秒`、`…处于锁定期，还需等待 42 秒`）、每条执行过的命令和 SFTP 会话——让机器旁边的人看一眼，比什么都快。
+
+### 11. 给远程程序传参数和数据
+
+把配置、JSON 这类**数据**交给远程程序时，不要拼进参数。数据里有中文、空格、引号时，从客户端到程序之间要过好几层各自独立的引号规则（客户端 shell → cmd → PowerShell → 程序自己解析命令行），任何一层写错，内容都会悄悄变样，而且不报错。按稳妥程度排：
+
+**① 文件 + stdin 重定向（首选）。** SFTP 把文件传上去，exec 里用 cmd 的 `<` 交给程序。文件里的字节一个不动地成为程序的 stdin：`& | ^ % < >`、中文、引号全都原样。
+
+```bash
+cat > xfer.txt <<'EOF'
+put newapi.json /C:/cfg/newapi.json
+EOF
+psftp -batch -hostkey "$MSH_FP" -P "$MSH_PORT" -l "$MSH_USER" -pw "$MSH_PASS" "$MSH_HOST" -b xfer.txt
+msh '"C:\Program Files (x86)\MyApp\app.exe" profile save - < C:\cfg\newapi.json'
+```
+
+文件要存成**不带 BOM** 的 UTF-8：文件带 BOM 时 BOM 也会原样进入 stdin，很多 JSON 解析器不认它。
+
+**② 直接调用，参数自己包好引号。** 适合短而简单的参数：程序路径和每个参数都用双引号包住，参数里面的双引号写成 `\"`。
+
+```bash
+msh '"C:\Program Files (x86)\MyApp\app.exe" profile save --json "{\"name\":\"NewAPI 中转站\"}"'
+```
+
+数据里出现下面任何一种，就不要当参数传，改走 ①：
+
+- `& | < >`：cmd 把它当成自己的符号，命令在这里被截断
+- `^`：被 cmd 吃掉；`%…%`：被 cmd 展开成环境变量
+- 反斜杠紧挨着引号（比如以 `\` 结尾的路径 `{"dir":"C:\\"}`）：Windows 程序解析参数时，引号前的反斜杠要翻倍才算数，简单替换会把它变成 `C:\"`
+- 换行：exec 命令不能有换行
+
+**③ 在 PowerShell 脚本里（脚本通道）：数据走管道。** 包装已经把编码设成不带 BOM 的 UTF-8，中文原样到达：
+
+```powershell
+Get-Content -Raw -Encoding UTF8 'C:\cfg\newapi.json' | & 'C:\Program Files (x86)\MyApp\app.exe' profile save -
+exit $LASTEXITCODE
+```
+
+`-Encoding UTF8` 不能省：PowerShell 5.1 读不带 BOM 的文件默认按系统代码页（中文 Windows 是 GBK），中文会乱码。
+
+**在 PowerShell 里不要把这类数据当参数传。** Windows PowerShell 5.1 交给 exe 的参数不保证原样（实测，`$json` 的值是 `{"name":"NewAPI 中转站"}`）：
+
+| 脚本里的写法 | 程序收到的参数 |
+| --- | --- |
+| `& $exe save --json $json` | `{name:NewAPI 中转站}` —— 引号全丢，程序报 `key must be a string` |
+| `& $exe save --json ($json -replace '"','\"')` | 在空格处被拆成 `{"name":"NewAPI` 和 `中转站"}` 两个参数 |
+| 给上一行的结果再包一层双引号 | 同样在空格处被拆开 |
+| `& $exe --% save --json "{\"name\":\"NewAPI x\"}"` | `{"name":"NewAPI x"}` —— `--%` 之后 PowerShell 不再插手，按 ② 的写法写 |
+
+规律：不带空格的参数原样交给程序，程序自己解析命令行时把引号吃掉（`{"a":"b"}` 变成 `{a:b}`）；带空格而里面没有 `\"` 时 PowerShell 替它加一对引号，引号同样丢失；里面一有 `\"` PowerShell 就不再加引号，参数被拆开。所以在 PowerShell 里，参数必须当参数传就用 `--%`，数据走 stdin。
+
+**在 exec 里经 `powershell -Command "…"` 用管道时**，脚本通道的包装帮不上忙，要自己设两个编码——只设 `$OutputEncoding` 的话，控制台代码页是 65001 时数据开头会多出 3 个 BOM 字节：
+
+```bash
+msh 'powershell -NoProfile -Command "$OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::InputEncoding = $OutputEncoding; Get-Content -Raw -Encoding UTF8 C:\cfg\newapi.json | & C:\Tools\app.exe profile save -"'
+```
+
+别把 JSON 本身塞进 `-Command "…"`：那是 cmd、PowerShell、程序三层引号套在一起。`-EncodedCommand` 只是把脚本换成了 base64，程序传参这一层的规矩一点没变——多行脚本走脚本通道（[3.2](#32-脚本通道)）。
 
 ---
 
@@ -469,8 +539,33 @@ GUI「日志」栏会实时显示登录、密码错误与锁定（`…连续密�
 | 23 | 密码明明正确，却 `Permission denied`；界面日志写着「处于锁定期，还需等待 N 秒」 | 登录保护：同一来源连续 `maxfail` 次密码错误后被锁定 `locktime` 秒 | 等锁定期过去；查日志里的来源和客户端有没有在后台反复试错。经 frp 等本地隧道接入时所有客户端共用一个来源，可把 `maxfail` 调大或设 0 |
 | 24 | paramiko 密码正确也报 `Authentication failed: transport shut down or saw EOF`（本机 `~/.ssh` 有密钥或开着 ssh-agent 时） | paramiko 默认先把本机密钥逐个试一遍，每换一种认证方式会重发一次服务请求，服务端据此断开连接 | `connect(..., look_for_keys=False, allow_agent=False)`；同一条连接上不要反复调用 `transport.auth_*()` |
 | 25 | exec 命令里含 `__UNITERM`，什么都没执行就返回 0 | 被当成终端集成探测吸收了（只认 256 字符以内的短命令） | 换个写法，别在短命令里带这个字样 |
+| 26 | 点了「停止服务」或「保存并重启服务」，客户端全都报连接断开 | 停止 = 断开所有已登录的连接；exec 启动的进程不受影响 | 重启前先停掉客户端，或改用重连 |
+| 27 | ssh-agent 里带了好几把钥匙，登录慢了零点几秒 | 排在前面、不在授权名单里的钥匙每把拖慢 0.25 秒 | 正常现象；介意就用 `-o IdentitiesOnly=yes -i 那一把` |
+| 28 | PowerShell 里 `& app.exe save --json $json`，程序报 `key must be a string`；改成 `($json -replace '"','\"')` 后 JSON 又在空格处被截断 | PowerShell 5.1 交给 exe 的参数不保证原样：引号被吃掉，或者参数被拆开 | 数据走 stdin（管道或 `<` 重定向）；必须当参数就用 `--%`，见 [五.11](#11-给远程程序传参数和数据) |
+| 29 | 经管道喂给程序的中文名变成 `???`；或者数据开头多了 3 个不可见字节，JSON 解析器报错 | PowerShell 5.1 的 `$OutputEncoding` 默认是 ASCII；控制台代码页是 65001 时 `[Console]::InputEncoding` 自带 BOM | 脚本通道已处理好；在 exec 的 `powershell -Command` 里自己把两个编码都设成不带 BOM 的 UTF-8，见 [五.11](#11-给远程程序传参数和数据) |
+| 30 | exec 直接调用 `"C:\Program Files (x86)\app.exe" … "{\"k\":\"v\"}"` 报 `'C:\Program' 不是内部或外部命令`（v1.3.0 的 exe） | 命令以引号开头且引号不止两个时，`cmd /C` 把首尾引号剥掉，带空格的路径断开 | 升级到 v1.3.0 之后的版本；或命令外面自己包一层 `cmd /S /C "<原命令>"`（升级后照样可用） |
+| 31 | 当参数传的 JSON 里有 `&`、`\|`、`<`、`>`：命令在这里断开；有 `^`、`%…%`：字符被吃掉或被展开 | exec 命令行由 cmd 解析，参数里写成 `\"` 的引号照样让 cmd 翻转引号状态 | 数据走 stdin，见 [五.11](#11-给远程程序传参数和数据) |
+| 32 | `Get-Content` 读 SFTP 上传的 JSON，中文乱码，再喂给程序就错了 | PowerShell 5.1 读不带 BOM 的文件默认按系统代码页（GBK） | `Get-Content -Raw -Encoding UTF8` |
 
 ### 版本差异
+
+目标机器上如果是 **v1.3.0 的 exe**（本文描述的是 v1.3.0 之后的代码），下面这些地方和本文不一样：
+
+- 「停止服务」只关监听端口，已经登录的连接和会话照常可用。
+- 交互终端：窗口大小变化不生效；终端开着时服务端不处理任何请求，一条会话攒到 17 条请求整条连接就卡死；客户端断开后终端里的进程永久残留；最后一段输出偶尔丢失。
+- 「公钥登录成功」在签名验证之前就写进日志，拿着公钥、没有私钥也能让日志里出现登录成功。
+- 界面日志写满 30000 字符后不再更新；登录名原样写进日志，不登录也能伪造出一行带时间戳的假日志。
+- 未认证的连接没有握手时限，数量也不限。
+- IPv6 地址逐个计数，换个地址就绕过锁定。
+- `mini_ssh_host_key.pem` 损坏时被悄悄换成一把新钥匙，所有客户端都会报主机密钥已变更。
+- `admin=1` 时自动监听被强制打开；以管理员身份启动过一次，自动提权就被打开。
+- 「保存并重启服务」会先停掉正在跑的服务再校验。
+- `cmd` 按 exe 所在目录、当前目录、PATH 的顺序查找。
+- exec 的命令原样接在 `cmd /C` 后面：命令以引号开头且引号不止两个时（`"C:\Program Files (x86)\app.exe" save --json "{\"k\":\"v\"}"`），首尾引号被 cmd 剥掉，带空格的程序路径断开。不升级的话把命令写成 `cmd /S /C "<原命令>"`（v1.3.0 之后照样可用）。
+- 带终端的 exec（`ssh -t 主机 命令`）命令里有换行时只执行第一行，退出码 0（不带终端的 exec 会拒绝）。
+- 脚本通道里往原生程序（exe）的管道输入默认是 ASCII：`$json | app.exe -` 里的中文变成 `?`。不升级的话在脚本开头自己写 `$OutputEncoding = New-Object System.Text.UTF8Encoding($false); [Console]::InputEncoding = $OutputEncoding`。
+
+最省事的区分方法：`msh '"C:\Windows\System32\cmd.exe" /C "echo v"'` 输出 `v` 的是 v1.3.0 之后；v1.3.0 报「目录名称无效。」、退出码 1（cmd 这一侧已实测；v1.3.0 的服务端只是把命令原样接在 `cmd /C` 后面）。用 `ssh -t` 连上后拖动窗口改变大小，终端内容跟着重排的也是 v1.3.0 之后（回环测试验证了 `window-change` 之后终端里的程序看到的宽度随之改变；真实窗口上的重排效果尚未实测）。机器旁有人时，点「停止服务」后已登录的客户端立刻断开，也是 v1.3.0 之后。
 
 目标机器上如果是 **v1.2.5 的 exe**（升级到 v1.3.0 即消失），下面这些地方和本文不一样：
 
@@ -513,10 +608,12 @@ maxfail=5                   ; 登录保护：同一来源连续密码错误多�
 locktime=60                 ; 锁定时长（秒）
 ```
 
-- `user` 留空 = 任意用户名都可登录（只验密码）。`pass` 为空则拒绝启动服务。
+- `user` 留空 = 任意用户名都可登录（只验密码）。`pass` 为空则拒绝启动服务。`user` / `pass` 首尾不能有空白字符，也不能有换行（ini 存不住这样的值），否则服务拒绝启动并提示。
+- `mini_ssh_host_key.pem` 损坏或不是一把能用的私钥时，服务拒绝启动并在弹窗里说明原因（删掉它再启动即可重新生成），不会悄悄换一把新的。
 - `autostart=0` 时打开程序不会监听，需点「启动服务」或用 `-autostart` 参数。
-- `admin=1`：启动时若未提权，会通过 UAC 重新拉起自己。机器旁没人点「是」时会回退为普通权限继续运行；命令是否真的带管理员权限请用 [五.8](#8-一句话判断远程会话是不是管理员) 判断。
-- **登录保护（`maxfail` / `locktime`，v1.3.0 起，界面上是「登录保护」一行）**：同一来源 IP 连续 `maxfail` 次密码错误后，`locktime` 秒内拒绝该来源的密码登录——密码正确也拒。登录成功清零计数；锁定期间再错不延长锁定；启用后每次密码错误都会拖慢 1 秒。**只针对密码**：公钥登录不计数、也不受锁定影响，客户端「先逐把试本机密钥再输密码」不会把自己锁住。改完要点「保存并重启服务」才生效。
+- `admin=1`：启动时若未提权，会通过 UAC 重新拉起自己。机器旁没人点「是」时会回退为普通权限继续运行；命令是否真的带管理员权限请用 [五.8](#8-一句话判断远程会话是不是管理员) 判断。提权后的实例和平时一样读 ini 里的 `autostart`，所以 `admin=1` 和 `autostart=0` 可以同时成立；以管理员身份直接启动程序（右键「以管理员身份运行」）不会打开这个选项。
+- 「保存并重启服务」先校验再重启：密码为空或端口不对时直接提示，正在跑的服务不动。重启会断开所有现有连接。
+- **登录保护（`maxfail` / `locktime`，v1.3.0 起，界面上是「登录保护」一行）**：同一来源 IP 连续 `maxfail` 次密码错误后，`locktime` 秒内拒绝该来源的密码登录——密码正确也拒。登录成功清零计数；锁定期间再错不延长锁定；启用后每次密码错误都会拖慢 1 秒。**只针对密码**：公钥登录不计数、也不受锁定影响，客户端「先逐把试本机密钥再输密码」不会把自己锁住（未授权的公钥每次失败拖慢 0.25 秒）。IPv6 地址按整个 /64 算一个来源。改完要点「保存并重启服务」才生效。
 - 经 frp 等本地隧道接入时，服务端看到的来源都是 `127.0.0.1`，**所有客户端共用一个计数**：公网上的扫描器连试 5 次会把你一起锁 60 秒。介意的话把 `maxfail` 调大，或设 0 关闭。
 
 启动参数：
@@ -671,10 +768,13 @@ SFTP 的绝对路径同样写 `/C:/...`；`sftp.stat('C:/Windows')` 这种带盘
 ## 十、安全须知
 
 - **密码即完全控制权**：拿到密码 = 以启动程序的那个 Windows 账号的身份执行任意命令，还是带桌面的那种。`mini_ssh_config.ini` 明文保存，注意保管。
-- 登录保护只管密码：同一来源连续 5 次密码错误锁定 60 秒（可调，见 [七](#七文件配置与启动参数)），能拖慢在线猜密码，但挡不住端口扫描，也没有 IP 白名单和审计。**务必放在隧道 / VPN / 防火墙之后**，不要把端口裸露在公网。
+- 登录保护只管密码：同一来源连续 5 次密码错误锁定 60 秒（可调，见 [七](#七文件配置与启动参数)；IPv6 按整个 /64 算一个来源），能拖慢在线猜密码，但挡不住端口扫描，也没有 IP 白名单和审计。**务必放在隧道 / VPN / 防火墙之后**，不要把端口裸露在公网。
+- 未认证的连接握手最多活 2 分钟，同时进行的握手最多 64 个；已登录的连接没有数量和时长限制。
+- 「停止服务」和「保存并重启服务」会断开所有已登录的连接；exec 启动的进程不受影响（[五.2](#2-长任务客户端断开不会杀远程进程)），要停掉它们得自己处理。
 - 勾选「以管理员身份运行」后，远程命令等同于管理员权限。
-- GUI 日志会显示执行过的完整命令，别把机密写进命令行。
+- GUI 日志会显示执行过的完整命令，别把机密写进命令行。日志只在界面上，保留最近约 64 KB，不落盘。
 - `mini_ssh_host_key.pem` 是服务端身份，泄露后别人可以伪造你的机器；公开仓库、截图里不要带它。
+- 服务端启动 `cmd`、`powershell`、记事本一律用 `System32` 下的绝对路径，不从 PATH、exe 所在目录或当前目录找，放在这些地方的同名程序不会被执行。
 - 未签名的 Go 程序可能被杀毒软件误报，加信任即可。
 
 ---
@@ -686,12 +786,13 @@ Go 1.26+，Windows，无需 CGO：
 ```bash
 git clone https://github.com/jiqing112/minissh-gui-go.git
 cd minissh-gui-go
+go mod tidy -diff   # 没有输出 = go.mod / go.sum 是整洁的
 go vet ./...
-go test ./...        # 纯函数的单元测试：脚本包装的头部检查、编码识别、登录计数的算术
+go test ./...       # 单元测试 + 在 127.0.0.1 临时端口上起真实服务端的回环测试 (会启动 cmd、PowerShell、ConPTY)
 go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
 ```
 
-图标和清单已编译进仓库里的 `rsrc.syso`，`go build` 直接可用。推送 `v*` 标签 → GitHub Actions 跑 vet、test、构建，发布 `MiniSSHServer-<tag>-windows-amd64.zip`。给改代码的 AI 看的说明在 [AGENTS.md](AGENTS.md)。
+图标和清单已编译进仓库里的 `rsrc.syso`，`go build` 直接可用。推送 `v*` 标签 → GitHub Actions 跑格式检查、`go mod tidy`、vet、test、构建（govulncheck 只提醒，不卡构建），发布 `MiniSSHServer-<tag>-windows-amd64.zip` 和它的 `.sha256`。给改代码的 AI 看的说明在 [AGENTS.md](AGENTS.md)。
 
 ## License
 

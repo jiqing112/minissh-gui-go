@@ -6,8 +6,11 @@ rsrc.syso.bak
 # runtime files (generated next to the exe)
 mini_ssh_config.ini
 mini_ssh_host_key.pem
-minissh_debug.log
+mini_ssh_authorized_keys
 known_hosts
+
+# debug log lives in %TEMP%; listed only in case TEMP points inside the tree
+minissh_debug.log
 
 # tooling
 /tmp/

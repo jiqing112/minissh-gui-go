@@ -4,17 +4,30 @@ on:
   push:
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   build:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Setup Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
           go-version: '1.26'
+          # 取 1.26 系列最新的补丁版本: 标准库的安全修复都在补丁版本里
+          check-latest: true
+
+      - name: Format
+        run: |
+          $files = gofmt -l .
+          if ($files) { Write-Error "gofmt needed:`n$files"; exit 1 }
+
+      - name: Module hygiene
+        run: go mod tidy -diff
 
       - name: Vet
         run: go vet ./...
@@ -25,8 +38,13 @@ jobs:
       - name: Build
         run: go build -trimpath -ldflags "-H windowsgui -s -w" -o MiniSSHServer.exe .
 
+      # 只作提醒, 不卡构建: 标准库有新漏洞时构建不应该自己红掉, 升级 Go 由人来决定
+      - name: Vulnerabilities (informational)
+        continue-on-error: true
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
       - name: Upload artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: MiniSSHServer
           path: MiniSSHServer.exe

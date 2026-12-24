@@ -5,7 +5,6 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
-	crand "crypto/rand"
 	"crypto/subtle"
 	"crypto/x509"
 	"encoding/base64"
@@ -15,6 +14,7 @@ import (
 	"fmt"
 	"image/png"
 	"io"
+	"io/fs"
 	"math/big"
 	"net"
 	"os"
@@ -23,6 +23,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode/utf16"
@@ -39,10 +40,9 @@ import (
 type appState struct {
 	mu          sync.Mutex
 	listener    net.Listener
+	conns       map[net.Conn]struct{} // 正在服务的连接, 停止服务时逐个关掉
 	running     bool
 	port        int
-	user        string
-	pass        string
 	adminWanted bool
 }
 
@@ -80,6 +80,8 @@ const (
 	defaultPort     = 58022
 	defaultMaxFail  = 5  // 同一来源 IP 连续密码错误多少次后锁定; 0 = 不限制
 	defaultLockSecs = 60 // 锁定时长(秒)
+	// 一把不在授权名单里的公钥让认证拖慢这么久。公钥猜不了, 所以不锁定; 这只是不让它毫无成本地刷。
+	pubkeyFailDelay = 250 * time.Millisecond
 )
 
 // settings 是 ini 里的配置。"以管理员身份运行"不在这里, 它单独放在 appState.adminWanted
@@ -96,11 +98,34 @@ func defaultSettings() settings {
 	return settings{port: defaultPort, maxFail: defaultMaxFail, lockSecs: defaultLockSecs}
 }
 
+// validate 检查一份设置能不能用来启动服务。启动和“保存并重启”都先过这一关:
+// 不合法的设置不会先把正在跑的服务停掉。
+func (s settings) validate() error {
+	switch {
+	case s.port <= 0 || s.port > 65535:
+		return fmt.Errorf("端口无效: %d", s.port)
+	case s.pass == "":
+		return fmt.Errorf("请先设置登录密码")
+	// ini 一行一个 key=value, 读的时候两头的空白会被去掉: 带首尾空白或换行的密码存一次就变了
+	case strings.TrimSpace(s.pass) != s.pass, strings.ContainsAny(s.pass, "\r\n"):
+		return fmt.Errorf("密码首尾不能有空白字符，也不能有换行")
+	case strings.TrimSpace(s.user) != s.user, strings.ContainsAny(s.user, "\r\n"):
+		return fmt.Errorf("用户名首尾不能有空白字符，也不能有换行")
+	case s.maxFail < 0, s.lockSecs <= 0:
+		return fmt.Errorf("登录保护的次数不能小于 0，锁定时长要大于 0 秒")
+	}
+	return nil
+}
+
 func loadIni() (s settings, admin, ok bool) {
 	data, err := os.ReadFile(iniPath())
 	if err != nil {
 		return settings{}, false, false
 	}
+	return parseIni(data)
+}
+
+func parseIni(data []byte) (s settings, admin, ok bool) {
 	s = defaultSettings()
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
@@ -135,15 +160,42 @@ func loadIni() (s settings, admin, ok bool) {
 	return s, admin, ok
 }
 
+func formatIni(s settings, admin bool) string {
+	return fmt.Sprintf("port=%d\nuser=%s\npass=%s\nautostart=%d\nadmin=%d\nmaxfail=%d\nlocktime=%d\n",
+		s.port, s.user, s.pass, b2i(s.auto), b2i(admin), s.maxFail, s.lockSecs)
+}
+
 func saveIni(s settings) {
 	st.mu.Lock()
 	admin := st.adminWanted
 	st.mu.Unlock()
-	content := fmt.Sprintf("port=%d\nuser=%s\npass=%s\nautostart=%d\nadmin=%d\nmaxfail=%d\nlocktime=%d\n",
-		s.port, s.user, s.pass, b2i(s.auto), b2i(admin), s.maxFail, s.lockSecs)
-	if err := os.WriteFile(iniPath(), []byte(content), 0644); err != nil {
+	// 此时窗口可能还没建出来, 界面日志会丢; 调试日志里也记一份
+	if err := writeFileAtomic(iniPath(), []byte(formatIni(s, admin)), 0644); err != nil {
 		logf("配置保存失败: %v", err)
+		dbgLog("配置保存失败: %v", err)
 	}
+}
+
+// writeFileAtomic 先写同目录下的临时文件, 再改名覆盖。写到一半断电或被强杀, 留不下一个截断的文件。
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName) // 改名成功以后这一步什么也不做
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	// CreateTemp 固定用 0600 创建, 这里改成调用方要的权限
+	if err := os.Chmod(tmpName, perm); err != nil {
+		return err
+	}
+	return os.Rename(tmpName, path)
 }
 
 // guiSettings 读取界面上的配置。只能在 UI 线程调用。
@@ -173,13 +225,20 @@ var (
 	authFails  = map[string]*failRecord{}
 )
 
+// 失败记录最多留这么多条。记录按来源存放, 对方换着地址来就能把这张表撑大; 到了上限先清过期的, 还满就挤掉最久没动过的。
+const maxFailRecords = 4096
+
 func sourceIP(addr net.Addr) string {
 	host, _, err := net.SplitHostPort(addr.String())
 	if err != nil {
 		host = addr.String()
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		return ip.String()
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String()
+		}
+		// 一个 IPv6 接入默认就分到一整个 /64, 地址可以随便换。按 /64 归并, 同一个来源换地址也逃不掉锁定。
+		return ip.Mask(net.CIDRMask(64, 128)).String()
 	}
 	return host
 }
@@ -201,15 +260,19 @@ func authFailed(ip string, maxFail, lockSecs int) (remaining time.Duration, just
 	now := time.Now()
 	authFailMu.Lock()
 	defer authFailMu.Unlock()
-	for k, r := range authFails {
-		if now.Sub(r.seen) > time.Hour && !now.Before(r.lockedUntil) {
-			delete(authFails, k)
-		}
-	}
 	r := authFails[ip]
 	if r == nil {
+		if len(authFails) >= maxFailRecords {
+			sweepAuthFails(now)
+		}
+		if len(authFails) >= maxFailRecords {
+			evictStalestAuthFail()
+		}
 		r = &failRecord{}
 		authFails[ip] = r
+	} else if r.lockedUntil.IsZero() && now.Sub(r.seen) > time.Hour {
+		// 一个多小时没再出错, 之前的次数不再算
+		r.count = 0
 	}
 	r.seen = now
 	if left := time.Until(r.lockedUntil); left > 0 {
@@ -231,6 +294,27 @@ func authOK(ip string) {
 	authFailMu.Lock()
 	delete(authFails, ip)
 	authFailMu.Unlock()
+}
+
+// sweepAuthFails 清掉过期的失败记录: 一小时没再出错, 并且不在锁定期里。表满了才调用, 不用每次失败都扫全表。
+func sweepAuthFails(now time.Time) {
+	for k, r := range authFails {
+		if now.Sub(r.seen) > time.Hour && !now.Before(r.lockedUntil) {
+			delete(authFails, k)
+		}
+	}
+}
+
+// evictStalestAuthFail 在清完还是满的时候挤掉最久没动静的一条。宁可少算一次失败, 也不让表无限长。
+func evictStalestAuthFail() {
+	var oldestKey string
+	var oldest time.Time
+	for k, r := range authFails {
+		if oldestKey == "" || r.seen.Before(oldest) {
+			oldestKey, oldest = k, r.seen
+		}
+	}
+	delete(authFails, oldestKey)
 }
 
 // authDenied 处理一次被拒绝的密码认证: 拖慢在线猜密码、记数、必要时锁定并写日志, 返回给 ssh 库的错误
@@ -259,13 +343,38 @@ func isElevated() bool {
 	return tok.IsElevated()
 }
 
+// windowsDir 返回 Windows 目录, 不依赖大小写不一的环境变量写法
+func windowsDir() string {
+	root := os.Getenv("SystemRoot")
+	if root == "" {
+		root = `C:\Windows`
+	}
+	return root
+}
+
+// system32Path 返回 System32 下一个系统程序的绝对路径。不去 PATH 里找, 更不在命令行里写不带路径的 cmd:
+// 经 PATH 找, 排在前面的人人可写目录里的同名程序会被当成系统程序执行; 不带路径的命令行交给 CreateProcess,
+// 它还会先搜 exe 所在目录和当前目录。
+func system32Path(name string) string {
+	return filepath.Join(windowsDir(), "System32", name)
+}
+
+func cmdPath() string { return system32Path("cmd.exe") }
+
+// cmdCommand 给 ConPTY 的命令行: 程序是带引号的绝对路径, 后面照常是给 cmd 的参数
+func cmdCommand(args string) string {
+	return `"` + cmdPath() + `" ` + args
+}
+
 func relaunchElevated() error {
 	exe, err := os.Executable()
 	if err != nil {
 		return err
 	}
-	ps := fmt.Sprintf("Start-Process -FilePath '%s' -ArgumentList '-autostart' -Verb RunAs", exe)
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", ps)
+	// 不带 -autostart: 提权后的实例和平时一样读 ini 里的 autostart, 否则勾了管理员就再也关不掉自动监听。
+	// 路径放进单引号里, 里面如果有单引号要写成两个。
+	ps := fmt.Sprintf("Start-Process -FilePath '%s' -Verb RunAs", strings.ReplaceAll(exe, "'", "''"))
+	cmd := exec.Command(powershellPath(), "-NoProfile", "-NonInteractive", "-Command", ps)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
 	return cmd.Run()
 }
@@ -342,11 +451,18 @@ func authKeysPath() string {
 	return filepath.Join(filepath.Dir(exe), "mini_ssh_authorized_keys")
 }
 
+// 授权文件的路径。做成变量是为了能在测试里指到临时文件。
+var authKeysFile = authKeysPath
+
 func loadAuthorizedKeys() ([]ssh.PublicKey, error) {
-	data, err := os.ReadFile(authKeysPath())
+	data, err := os.ReadFile(authKeysFile())
 	if err != nil {
 		return nil, err
 	}
+	return parseAuthorizedKeys(data), nil
+}
+
+func parseAuthorizedKeys(data []byte) []ssh.PublicKey {
 	var keys []ssh.PublicKey
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
@@ -357,17 +473,17 @@ func loadAuthorizedKeys() ([]ssh.PublicKey, error) {
 			keys = append(keys, k)
 		}
 	}
-	return keys, nil
+	return keys
 }
 
+// genPassword 生成 n 位随机密码。随机源出错时直接崩溃: 退回成可预测的密码比不启动危险得多。
 func genPassword(n int) string {
 	const set = "ABCDEFGHJKLMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"
 	b := make([]byte, n)
 	for i := range b {
-		idx, err := crand.Int(crand.Reader, big.NewInt(int64(len(set))))
+		idx, err := rand.Int(rand.Reader, big.NewInt(int64(len(set))))
 		if err != nil {
-			b[i] = set[i%len(set)]
-			continue
+			panic("crypto/rand 不可用: " + err.Error())
 		}
 		b[i] = set[idx.Int64()]
 	}
@@ -407,33 +523,150 @@ func loadAppIcon() (*walk.Icon, error) {
 	return walk.NewIconFromImage(img)
 }
 
+// ---- 日志 ----
+//
+// 日志先进一个有上限的缓冲, 界面上的日志框只是这个缓冲的显示, 不能反过来拿它当存储:
+// 编辑控件自己有字符上限, 写满以后继续追加的内容会被悄悄丢掉, 日志看上去就停住了。
+// 另外, 没登录的客户端也能让日志多出一行 (登录失败), 所以写进日志的客户端数据都要先过 logName。
+
+// 缓冲里最多留这么多字节的日志, 超过就丢掉最旧的一段。不要随手调大: 裁剪要整体重设日志框,
+// 实测上限 64KB 时界面线程停约 40ms, 256KB 要停约 160ms。
+const maxLogBytes = 64 << 10
+
+var (
+	logMu      sync.Mutex
+	logText    bytes.Buffer
+	logShown   int         // 日志框里已经有了 logText 的前多少字节
+	logReset   bool        // 上次刷新以后缓冲被裁过, 下次要整体重设日志框
+	logSyncing bool        // 界面线程上已经排了一次刷新
+	uiReady    atomic.Bool // 窗口建好以后才能往界面里刷
+)
+
 func logf(format string, a ...interface{}) {
 	line := time.Now().Format("15:04:05 ") + fmt.Sprintf(format, a...) + "\r\n"
-	if mw == nil {
+	logMu.Lock()
+	logText.WriteString(line)
+	if logText.Len() > maxLogBytes {
+		trimLogLocked()
+		logReset = true
+	}
+	// 排了一次刷新以后再来多少行都不用再排: 那一次会把它们合成一批带上 (往日志框追加一次约 0.3ms, 和带多少行无关)
+	needSync := uiReady.Load() && !logSyncing
+	logSyncing = logSyncing || needSync
+	logMu.Unlock()
+	if needSync {
+		mw.Synchronize(syncLogWidget)
+	}
+}
+
+// syncLogWidget 把缓冲里的新内容刷到日志框上。只在界面线程上执行。
+func syncLogWidget() {
+	logMu.Lock()
+	var add []byte
+	var all string
+	if logReset {
+		all = logText.String()
+		logReset, logShown = false, len(all)
+	} else if logText.Len() > logShown {
+		add = append([]byte(nil), logText.Bytes()[logShown:]...)
+		logShown = logText.Len()
+	}
+	logSyncing = false
+	logMu.Unlock()
+	if logTE == nil {
 		return
 	}
-	mw.Synchronize(func() {
-		if logTE != nil {
-			logTE.AppendText(line)
+	if all != "" {
+		logTE.SetText(all)
+	} else if len(add) > 0 {
+		logTE.AppendText(string(add))
+	}
+}
+
+// trimLogLocked 丢掉最旧的日志, 留下最近不超过上限一半的内容, 从一行的开头开始
+func trimLogLocked() {
+	b := logText.Bytes()
+	keep := len(b) - maxLogBytes/2
+	if i := bytes.IndexByte(b[keep:], '\n'); i >= 0 {
+		keep += i + 1
+	} else {
+		keep = len(b)
+	}
+	rest := append([]byte(nil), b[keep:]...)
+	logText.Reset()
+	logText.Write(rest)
+}
+
+// logSnapshot 返回缓冲里现有的全部日志
+func logSnapshot() string {
+	logMu.Lock()
+	defer logMu.Unlock()
+	return logText.String()
+}
+
+// logName 把客户端报上来的登录名变成可以安全写进日志的文本。它来自还没通过认证的一方:
+// 限长, 含换行或别的不可打印字符时整体转义。否则任何人不登录就能往日志里塞一行假的“登录成功”。
+func logName(s string) string {
+	return logLine(truncateRunes(s, 64))
+}
+
+// logLine 把客户端来的一段文本变成可以安全写进日志的内容: 含换行或别的不可打印字符时整体转义, 不限长。
+// exec 命令是登录后发来的, 同样不能原样进日志: 带换行的命令能插进一行假的“登录成功”。
+func logLine(s string) string {
+	if !utf8.ValidString(s) {
+		return strconv.Quote(s)
+	}
+	for _, r := range s {
+		if !strconv.IsPrint(r) {
+			return strconv.Quote(s)
 		}
-	})
+	}
+	return s
+}
+
+// truncateRunes 把 s 截到最多 n 个字符, 从字符边界处截断
+func truncateRunes(s string, n int) string {
+	count := 0
+	for i := range s {
+		if count == n {
+			return s[:i] + "…"
+		}
+		count++
+	}
+	return s
 }
 
 // ---- host key: load or create next to the exe ----
 
-func loadHostKey() (ssh.Signer, error) {
+func hostKeyPath() string {
 	exePath, err := os.Executable()
 	if err != nil {
+		return "mini_ssh_host_key.pem"
+	}
+	return filepath.Join(filepath.Dir(exePath), "mini_ssh_host_key.pem")
+}
+
+func loadHostKey() (ssh.Signer, error) {
+	return loadHostKeyFrom(hostKeyPath())
+}
+
+// loadHostKeyFrom 读 keyPath 处的主机密钥, 没有这个文件就生成一把新的写进去。
+// 文件在却用不了的时候返回错误, 不悄悄换一把: 换了以后所有客户端都会报“主机密钥已变更”。
+func loadHostKeyFrom(keyPath string) (ssh.Signer, error) {
+	data, err := os.ReadFile(keyPath)
+	switch {
+	case err == nil:
+		signer, perr := ssh.ParsePrivateKey(data)
+		if perr != nil {
+			return nil, fmt.Errorf("%s 不是一把能用的私钥 (%v)；请删除它让程序重新生成，或者换成一个未加密的私钥文件",
+				filepath.Base(keyPath), perr)
+		}
+		logf("已加载主机密钥 %s", filepath.Base(keyPath))
+		return signer, nil
+	case !errors.Is(err, fs.ErrNotExist):
 		return nil, err
 	}
-	keyPath := filepath.Join(filepath.Dir(exePath), "mini_ssh_host_key.pem")
-	if data, err := os.ReadFile(keyPath); err == nil {
-		if signer, err := ssh.ParsePrivateKey(data); err == nil {
-			logf("已加载主机密钥 %s", filepath.Base(keyPath))
-			return signer, nil
-		}
-	}
-	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, err
 	}
@@ -442,80 +675,107 @@ func loadHostKey() (ssh.Signer, error) {
 		return nil, err
 	}
 	pemData := pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der})
-	if err := os.WriteFile(keyPath, pemData, 0600); err != nil {
+	if err := writeFileAtomic(keyPath, pemData, 0600); err != nil {
 		return nil, err
 	}
 	signer, err := ssh.ParsePrivateKey(pemData)
 	if err != nil {
 		return nil, err
 	}
-	_ = pub
 	logf("已生成新主机密钥 %s", filepath.Base(keyPath))
 	return signer, nil
 }
 
 // ---- ssh server ----
 
+// 未认证连接的限制。没有这两条, 谁都能开一堆连接停在握手中间, 每条白占一个协程和一份缓冲。
+// 时长与 OpenSSH 的 LoginGraceTime 默认值一致: 客户端输密码、解密私钥的时间都算在里面, 不能太短。
+var (
+	handshakeTimeout = 2 * time.Minute
+	maxHandshakes    = 64
+)
+
+var handshakeMu sync.Mutex
+var handshakeCount int // 正在握手的连接数
+
+// beginHandshake 记下一条开始握手的连接; 同时进行的握手已经到上限时返回 false
+func beginHandshake() bool {
+	handshakeMu.Lock()
+	defer handshakeMu.Unlock()
+	if handshakeCount >= maxHandshakes {
+		return false
+	}
+	handshakeCount++
+	return true
+}
+
+func endHandshake() {
+	handshakeMu.Lock()
+	handshakeCount--
+	handshakeMu.Unlock()
+}
+
+// newServerConfig 按一份设置构造服务端配置 (不含主机密钥)。账号和密码在启动时定格, 之后改界面不影响正在跑的服务。
+func newServerConfig(s settings) *ssh.ServerConfig {
+	maxFail, lockSecs := s.maxFail, s.lockSecs
+	return &ssh.ServerConfig{
+		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
+			ip := sourceIP(c.RemoteAddr())
+			if authLocked(ip) {
+				return nil, authDenied(ip, maxFail, lockSecs, fmt.Sprintf("认证被拒绝(锁定期间不检查密码): %s@%s", logName(c.User()), c.RemoteAddr()))
+			}
+			userOK := s.user == "" || subtle.ConstantTimeCompare([]byte(c.User()), []byte(s.user)) == 1
+			passOK := subtle.ConstantTimeCompare(pass, []byte(s.pass)) == 1
+			if userOK && passOK {
+				authOK(ip)
+				logf("登录成功: %s@%s", logName(c.User()), c.RemoteAddr())
+				return &ssh.Permissions{}, nil
+			}
+			return nil, authDenied(ip, maxFail, lockSecs, fmt.Sprintf("密码错误: %s@%s", logName(c.User()), c.RemoteAddr()))
+		},
+		// 只回答“这把钥匙在不在授权名单里”。客户端此时多半只是来询问, 还没出示签名, 所以这里不记成功日志;
+		// 也不参与登录失败限制 (见文件前面对此的说明)。
+		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
+			keys, err := loadAuthorizedKeys()
+			if err != nil || len(keys) == 0 {
+				return nil, fmt.Errorf("no authorized keys")
+			}
+			mine := key.Marshal()
+			for _, k := range keys {
+				if k.Type() == key.Type() && bytes.Equal(k.Marshal(), mine) {
+					return &ssh.Permissions{}, nil
+				}
+			}
+			logf("公钥认证失败(未授权): %s@%s (指纹 %s)", logName(c.User()), c.RemoteAddr(), ssh.FingerprintSHA256(key))
+			// 公钥猜不了, 所以不计数也不锁定; 但也不让它毫无成本地刷日志、反复读授权文件
+			time.Sleep(pubkeyFailDelay)
+			return nil, fmt.Errorf("key not authorized")
+		},
+		// 能走到这里说明签名已经验过, 这才是真正的公钥登录成功
+		VerifiedPublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey, perms *ssh.Permissions, _ string) (*ssh.Permissions, error) {
+			logf("公钥登录成功: %s@%s (指纹 %s)", logName(c.User()), c.RemoteAddr(), ssh.FingerprintSHA256(key))
+			return perms, nil
+		},
+	}
+}
+
 func startServer(s settings) error {
+	if err := s.validate(); err != nil {
+		return err
+	}
 	st.mu.Lock()
 	if st.running {
 		st.mu.Unlock()
 		return fmt.Errorf("服务已在运行")
 	}
-	if s.port <= 0 || s.port > 65535 {
-		dbgLog("startServer: 端口无效 %d", s.port)
-		st.mu.Unlock()
-		return fmt.Errorf("端口无效: %d", s.port)
-	}
-	if s.pass == "" {
-		st.mu.Unlock()
-		return fmt.Errorf("请先设置登录密码")
-	}
-	st.port, st.user, st.pass = s.port, s.user, s.pass
+	st.port = s.port
 	st.mu.Unlock()
 
 	signer, err := loadHostKey()
 	if err != nil {
 		return fmt.Errorf("主机密钥: %v", err)
 	}
-
-	maxFail, lockSecs := s.maxFail, s.lockSecs
-	config := &ssh.ServerConfig{
-		PasswordCallback: func(c ssh.ConnMetadata, pass []byte) (*ssh.Permissions, error) {
-			ip := sourceIP(c.RemoteAddr())
-			if authLocked(ip) {
-				return nil, authDenied(ip, maxFail, lockSecs, fmt.Sprintf("认证被拒绝(锁定期间不检查密码): %s@%s", c.User(), c.RemoteAddr()))
-			}
-			st.mu.Lock()
-			u, pw := st.user, st.pass
-			st.mu.Unlock()
-			userOK := u == "" || subtle.ConstantTimeCompare([]byte(c.User()), []byte(u)) == 1
-			passOK := subtle.ConstantTimeCompare(pass, []byte(pw)) == 1
-			if userOK && passOK {
-				authOK(ip)
-				logf("登录成功: %s@%s", c.User(), c.RemoteAddr())
-				return &ssh.Permissions{}, nil
-			}
-			return nil, authDenied(ip, maxFail, lockSecs, fmt.Sprintf("密码错误: %s@%s", c.User(), c.RemoteAddr()))
-		},
-		// 不参与登录失败限制, 行为与 v1.2.5 相同 (见文件前面对此的说明)
-		PublicKeyCallback: func(c ssh.ConnMetadata, key ssh.PublicKey) (*ssh.Permissions, error) {
-			keys, err := loadAuthorizedKeys()
-			if err != nil || len(keys) == 0 {
-				return nil, fmt.Errorf("no authorized keys")
-			}
-			fp := ssh.FingerprintSHA256(key)
-			mine := key.Marshal()
-			for _, k := range keys {
-				if k.Type() == key.Type() && bytes.Equal(k.Marshal(), mine) {
-					logf("公钥登录成功: %s@%s (指纹 %s)", c.User(), c.RemoteAddr(), fp)
-					return &ssh.Permissions{}, nil
-				}
-			}
-			logf("公钥认证失败(未授权): %s@%s (指纹 %s)", c.User(), c.RemoteAddr(), fp)
-			return nil, fmt.Errorf("key not authorized")
-		},
-	}
+	config := newServerConfig(s)
 	config.AddHostKey(signer)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", s.port))
@@ -532,16 +792,18 @@ func startServer(s settings) error {
 
 	logf("SSH 服务已启动，监听端口 %d", s.port)
 
-	go func() {
-		for {
-			conn, err := ln.Accept()
-			if err != nil {
-				break
-			}
-			go handleConn(conn, config)
-		}
-	}()
+	go acceptLoop(ln, config)
 	return nil
+}
+
+func acceptLoop(ln net.Listener, config *ssh.ServerConfig) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go handleConn(conn, config, ln)
+	}
 }
 
 func stopServer() {
@@ -549,14 +811,46 @@ func stopServer() {
 	defer st.mu.Unlock()
 	if st.listener != nil {
 		st.listener.Close()
+		st.listener = nil
+	}
+	// 只关监听器的话, 已经登录的连接和它们的会话还会继续可用。停止 = 全部断开。
+	for c := range st.conns {
+		c.Close()
 	}
 	st.running = false
 	logf("SSH 服务已停止")
 }
 
-func handleConn(c net.Conn, config *ssh.ServerConfig) {
+func handleConn(c net.Conn, config *ssh.ServerConfig, ln net.Listener) {
 	defer c.Close()
+
+	// 登记下来, 停止服务时才能把已经在服务的连接一起关掉。
+	// 接到连接和登记之间服务可能刚好被停了 (监听器已经关掉), 这样的连接直接关掉。
+	st.mu.Lock()
+	if st.listener != ln {
+		st.mu.Unlock()
+		return
+	}
+	if st.conns == nil {
+		st.conns = map[net.Conn]struct{}{}
+	}
+	st.conns[c] = struct{}{}
+	st.mu.Unlock()
+	defer func() {
+		st.mu.Lock()
+		delete(st.conns, c)
+		st.mu.Unlock()
+	}()
+
+	if !beginHandshake() {
+		// 正在进行的握手已经到上限。新连接不在门口排队, 直接关掉: 排队的那些同样没人认证。
+		dbgLog("handleConn: 同时进行的握手已达上限, 关闭 %s", c.RemoteAddr())
+		return
+	}
+	// 握手阶段限时: 到时间还没认证通过, 读操作出错, 握手随之失败
+	_ = c.SetReadDeadline(time.Now().Add(handshakeTimeout))
 	sconn, chans, reqs, err := ssh.NewServerConn(c, config)
+	endHandshake()
 	if err != nil {
 		// 密码/公钥错误已经写在界面日志里; 这里只记协议层面的失败, 例如客户端在认证中途重发了服务请求
 		var authErr *ssh.ServerAuthError
@@ -565,6 +859,8 @@ func handleConn(c net.Conn, config *ssh.ServerConfig) {
 		}
 		return
 	}
+	// 认证通过以后不再限时: 空闲的会话 (比如开着的交互终端) 想挂多久挂多久
+	_ = c.SetReadDeadline(time.Time{})
 	defer sconn.Close()
 	go ssh.DiscardRequests(reqs)
 	for newChan := range chans {
@@ -583,9 +879,35 @@ func handleConn(c net.Conn, config *ssh.ServerConfig) {
 func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 	defer ch.Close()
 	ctx := &sessionCtx{ch: ch, user: user, ptyW: 120, ptyH: 30}
-	for req := range inReqs {
+	user = logName(user)
+	var ptyDone <-chan struct{} // 终端会话在后台跑着时, 它一结束就关闭
+	for {
+		// 终端会话放到后台跑, 这个循环接着收请求: window-change 得有人处理, 而且这些请求没人收的话
+		// 攒满缓冲以后整条连接都会卡住 (见 x/crypto 往 incomingRequests 里的阻塞发送)。
+		// 非终端的 exec / 脚本 / SFTP 仍然在这里原地跑完就结束会话。
+		var req *ssh.Request
+		select {
+		case <-ptyDone:
+			// 终端里的程序退出了
+			return
+		case r, ok := <-inReqs:
+			if !ok {
+				// 通道被客户端关了, 或者连接断了。终端会话没法重新接上, 连同里面的程序一起结束。
+				ctx.stopPTY()
+				if ptyDone != nil {
+					<-ptyDone
+				}
+				return
+			}
+			req = r
+		}
 		switch req.Type {
 		case "pty-req":
+			if ptyDone != nil {
+				// 终端已经在跑: 一条会话只分配一个终端, 改尺寸用 window-change
+				req.Reply(false, nil)
+				continue
+			}
 			var p struct {
 				Term       string
 				Cols, Rows uint32
@@ -594,7 +916,7 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			}
 			if err := ssh.Unmarshal(req.Payload, &p); err == nil && p.Cols > 0 && p.Rows > 0 {
 				ctx.mu.Lock()
-				ctx.ptyW, ctx.ptyH = int(p.Cols), int(p.Rows)
+				ctx.ptyW, ctx.ptyH = ptySize(int(p.Cols), int(p.Rows))
 				ctx.mu.Unlock()
 			}
 			ctx.mu.Lock()
@@ -605,8 +927,12 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			var p struct {
 				Cols, Rows, PixW, PixH uint32
 			}
+			applied := false
 			if err := ssh.Unmarshal(req.Payload, &p); err == nil {
-				ctx.doResize(int(p.Cols), int(p.Rows))
+				applied = ctx.resize(int(p.Cols), int(p.Rows))
+			}
+			if req.WantReply {
+				req.Reply(applied, nil)
 			}
 		case "exec":
 			var p struct {
@@ -616,12 +942,33 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 				req.Reply(false, nil)
 				continue
 			}
+			if ptyDone != nil {
+				// 这条会话上已经有终端在跑; 协议里一条会话只跑一个程序
+				req.Reply(false, nil)
+				continue
+			}
+			ctx.mu.Lock()
+			hasPty := ctx.hasPty
+			ctx.mu.Unlock()
 			req.Reply(true, nil)
 			trimmed := strings.TrimSpace(p.Command)
+			if strings.ContainsAny(trimmed, "\r\n") {
+				// cmd 只执行第一行, 其余部分静默丢掉 (带终端时退出码还是 0), 所以直接拒绝, 不“帮你执行第一行”。
+				// 带不带终端都在这里拦下, 两条路径的规矩要一样。
+				logf("拒绝执行 (命令含换行): %s (user=%s)", logLine(trimmed), user)
+				if hasPty {
+					// 带终端的会话里输出本来就是合在一起的, 说明写到同一个流里 (和下面 pty error 一样)
+					fmt.Fprint(ch, execNewlineError+"\r\n")
+				} else {
+					fmt.Fprint(ch.Stderr(), execNewlineError+"\r\n")
+				}
+				ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
+				return
+			}
 			// 终端(如 UniTerm)的 shell 集成探测命令: 静默成功, 不产生噪音。
 			// 只认很短的命令, 正常使用中提到这个字样的长命令照常执行; 回完退出码要直接结束会话, 否则客户端会一直等
 			if len(trimmed) <= 256 && (strings.Contains(trimmed, "__UNITERM") || strings.HasPrefix(trimmed, "$__uniterm")) {
-				logf("忽略终端集成探测: %s", trimmed)
+				logf("忽略终端集成探测: %s", logLine(trimmed))
 				ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{0}))
 				return
 			}
@@ -630,28 +977,30 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 				runScript(ctx.ch)
 				return
 			}
-			logf("执行: %s (user=%s)", trimmed, user)
+			logf("执行: %s (user=%s)", logLine(trimmed), user)
+			if hasPty {
+				// 终端在后台跑, 这个循环接着收请求, 直到它结束或者通道被关
+				ptyDone = startPTY(ctx, cmdCommandLine(trimmed))
+				continue
+			}
+			runExec(ctx.ch, trimmed)
+			return
+		case "shell":
+			if ptyDone != nil {
+				req.Reply(false, nil)
+				continue
+			}
+			req.Reply(true, nil)
 			ctx.mu.Lock()
 			hasPty := ctx.hasPty
 			ctx.mu.Unlock()
 			if hasPty {
-				runPTY(ctx, "cmd /C "+trimmed, false)
-			} else {
-				runExec(ctx.ch, trimmed)
-			}
-			return
-		case "shell":
-			req.Reply(true, nil)
-			ctx.mu.Lock()
-			hasPty, pw, ph := ctx.hasPty, ctx.ptyW, ctx.ptyH
-			ctx.mu.Unlock()
-			if hasPty {
 				logf("打开 PTY 交互 shell (user=%s)", user)
-				runPTY(ctx, "cmd /C chcp 65001>nul & echo [MiniSSH session ready - type exit to disconnect] & cmd /K", false, pw, ph)
-			} else {
-				logf("脚本通道 (user=%s)", user)
-				runScript(ch)
+				ptyDone = startPTY(ctx, cmdCommand(`/C chcp 65001>nul & echo [MiniSSH session ready - type exit to disconnect] & "`+cmdPath()+`" /K`))
+				continue
 			}
+			logf("脚本通道 (user=%s)", user)
+			runScript(ch)
 			return
 		case "subsystem":
 			var p struct {
@@ -710,6 +1059,8 @@ type sessionCtx struct {
 	ptyH     int
 	hasPty   bool
 	resizeFn func(w, h int)
+	abortPTY func() // 结束当前终端会话的办法; nil = 没有终端在跑
+	ptyStop  bool   // 通道已经关了: 终端一登记上来就结束
 }
 
 func (c *sessionCtx) setResize(fn func(w, h int)) {
@@ -718,22 +1069,107 @@ func (c *sessionCtx) setResize(fn func(w, h int)) {
 	c.mu.Unlock()
 }
 
-func (c *sessionCtx) doResize(w, h int) {
+// catchUpResize 在刚登记了改大小的办法之后调用一次: 伪终端是按 startW x startH 启动的, 启动花的那几十毫秒里
+// 客户端可能又报过尺寸, 那时办法还没登记, 没能马上应用。现在按记下的最新尺寸补一次 (重复应用没有副作用)。
+func (c *sessionCtx) catchUpResize(startW, startH int) {
 	c.mu.Lock()
-	fn := c.resizeFn
-	c.mu.Unlock()
-	if fn != nil {
-		fn(w, h)
+	defer c.mu.Unlock()
+	if c.resizeFn != nil && (c.ptyW != startW || c.ptyH != startH) {
+		c.resizeFn(c.ptyW, c.ptyH)
 	}
 }
 
-// runPTY 在 ConPTY 伪终端中运行命令行, 提供真实的交互式终端体验
-// echoInput=true 时由服务端回显用户输入 (ConPTY 不回显, 回显是终端的职责)
-func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
-	w, h := ctx.ptyW, ctx.ptyH
-	if len(dims) == 2 {
-		w, h = dims[0], dims[1]
+// resize 记下客户端报来的终端尺寸, 终端在跑就马上改大小。返回终端是不是真的在跑:
+// 没在跑 (还没到 exec / shell) 时尺寸留给 startPTY 用, 要求回复的请求按失败回。
+// 改大小在锁里面做: runPTY 收尾时先经 setResize(nil) 拿到锁才去关伪终端, 所以不会有改大小落在关闭之后
+// (对着已经关掉的伪终端调 ResizePseudoConsole 是用已释放的内存)。
+func (c *sessionCtx) resize(w, h int) bool {
+	w, h = ptySize(w, h)
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.ptyW, c.ptyH = w, h
+	if c.resizeFn == nil {
+		return false
 	}
+	c.resizeFn(w, h)
+	return true
+}
+
+// setPTY 登记“怎么结束当前终端” (nil = 终端已经结束)。登记之前通道可能已经关了, 这时要马上结束。
+func (c *sessionCtx) setPTY(abort func()) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.abortPTY = abort
+	if abort != nil && c.ptyStop {
+		abort()
+	}
+}
+
+// stopPTY 请求结束当前终端会话。终端还没登记上来时先记下, 等它一登记就结束。
+func (c *sessionCtx) stopPTY() {
+	c.mu.Lock()
+	c.ptyStop = true
+	abort := c.abortPTY
+	c.mu.Unlock()
+	if abort != nil {
+		abort()
+	}
+}
+
+// startPTY 把 runPTY 放到后台跑, 让会话的请求循环接着处理 window-change, 返回它在结束时关闭的通道。
+func startPTY(ctx *sessionCtx, commandLine string) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		runPTY(ctx, commandLine)
+	}()
+	return done
+}
+
+// ptySize 把客户端报来的终端尺寸收进合理范围。库内部按 int16 截断, 0xFFFFFFFF 这样的值会变成 65535。
+func ptySize(w, h int) (int, int) {
+	return clampDim(w), clampDim(h)
+}
+
+func clampDim(n int) int {
+	if n < 1 {
+		return 1
+	}
+	if n > 1000 {
+		return 1000
+	}
+	return n
+}
+
+// 进程退出以后, 输出管道这么久没有新内容就当它送完了; 连续有新内容时最多再等这么久
+const (
+	ptyDrainIdle = 100 * time.Millisecond
+	ptyDrainMax  = 5 * time.Second
+)
+
+// flowReader 每读到数据就往 flow 里放一个信号 (里面已经有一个时不重复放), 用来看输出管道是不是还在往外吐东西
+type flowReader struct {
+	r    io.Reader
+	flow chan<- struct{}
+}
+
+func (f *flowReader) Read(p []byte) (int, error) {
+	n, err := f.r.Read(p)
+	if n > 0 {
+		select {
+		case f.flow <- struct{}{}:
+		default:
+		}
+	}
+	return n, err
+}
+
+// runPTY 在 ConPTY 伪终端中运行命令行, 提供真实的交互式终端体验
+func runPTY(ctx *sessionCtx, commandLine string) {
+	// 尺寸只认 ctx 里记着的: pty-req 和之后的 window-change 都更新它, 启动时就不会用到过期的尺寸
+	ctx.mu.Lock()
+	w, h := ctx.ptyW, ctx.ptyH
+	ctx.mu.Unlock()
 	opts := []conpty.ConPtyOption{conpty.ConPtyDimensions(w, h)}
 	if wd := os.Getenv("USERPROFILE"); wd != "" {
 		opts = append(opts, conpty.ConPtyWorkDir(wd))
@@ -747,13 +1183,23 @@ func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
 	}
 	defer cpt.Close()
 
+	// 结束终端只走取消: 由本协程在 Wait 返回以后调用 cpt.Close() (它会结束整个伪终端和里面的进程),
+	// 不让别的协程在 Wait 还握着进程句柄的时候去关它。
+	wctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ctx.setPTY(cancel)
+	defer ctx.setPTY(nil)
+
 	ctx.setResize(func(width, height int) {
 		_ = cpt.Resize(width, height)
 	})
+	defer ctx.setResize(nil)
+	ctx.catchUpResize(w, h)
 
+	flow := make(chan struct{}, 1)
 	done := make(chan struct{})
 	go func() {
-		_, _ = io.Copy(ctx.ch, cpt)
+		_, _ = io.Copy(ctx.ch, &flowReader{r: cpt, flow: flow})
 		close(done)
 	}()
 	go func() {
@@ -762,9 +1208,6 @@ func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
 			n, err := ctx.ch.Read(buf)
 			if n > 0 {
 				_, _ = cpt.Write(buf[:n])
-				if echoInput {
-					_, _ = ctx.ch.Write(buf[:n])
-				}
 			}
 			if err != nil {
 				return
@@ -772,15 +1215,43 @@ func runPTY(ctx *sessionCtx, commandLine string, echoInput bool, dims ...int) {
 		}
 	}()
 
-	exitCode, werr := cpt.Wait(context.Background())
+	// 进程一退出 Wait 立刻返回; 取消则要等它下一次醒来 (库每秒查一次 ctx), 所以断开以后终端里的进程最多再活 1 秒
+	exitCode, werr := cpt.Wait(wctx)
 	ctx.setResize(nil)
+	ctx.setPTY(nil)
+	if wctx.Err() != nil || drainPTY(done, flow) {
+		// 输出已经没人看了 (客户端断开) 或者送不动了。关伪终端之前把管道交给一个没人看的读者:
+		// 伪终端关闭前还会往外吐最后一段输出, 没人读的话 ClosePseudoConsole 会被憋住。
+		go func() { _, _ = io.Copy(io.Discard, cpt) }()
+	}
 
-	// 真实退出码原样回传, 与 exec 通道一致; 等待本身出错才记为 1
+	// 真实退出码原样回传, 与 exec 通道一致; 等待本身出错 (包括会话被取消) 才记为 1
 	code := exitCode
 	if werr != nil {
 		code = 1
 	}
 	ctx.ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{code}))
+}
+
+// drainPTY 在进程退出以后等输出管道里剩下的内容送完: 一小段时间内没有新数据就算完。
+// 返回 true 表示等不下去了 (输出已经送不出去, 或者一直有新数据)。
+func drainPTY(done <-chan struct{}, flow <-chan struct{}) bool {
+	idle := time.NewTimer(ptyDrainIdle)
+	defer idle.Stop()
+	maxWait := time.NewTimer(ptyDrainMax)
+	defer maxWait.Stop()
+	for {
+		select {
+		case <-done:
+			return true
+		case <-flow:
+			idle.Reset(ptyDrainIdle)
+		case <-idle.C:
+			return false
+		case <-maxWait.C:
+			return true
+		}
+	}
 }
 
 // sshStdinPipe 把 SSH 通道的读端接到子进程的 stdin, 返回给子进程用的读端和启动后要调用的清理函数。
@@ -799,19 +1270,23 @@ func sshStdinPipe(ch ssh.Channel) (*os.File, func()) {
 	return pr, func() { _ = pr.Close() }
 }
 
+// cmdCommandLine 返回“在 cmd 里原样执行这条命令”的命令行: 整条命令外面再包一对引号, 交给 cmd /S /C。
+// cmd 对 /C 后面的内容有一条老规矩: 不满足保留条件时 (比如引号不止两个), 就把第一个和最后一个引号剥掉。
+// 于是 "C:\Program Files (x86)\app.exe" a "b" 会被拆成 C:\Program Files (x86)\app.exe" a "b —— 带空格的路径断了,
+// 或者首尾的引号没了。包一层外层引号以后 cmd 只剥这一对, 里面的内容一个字符不动。
+func cmdCommandLine(command string) string {
+	return cmdCommand(`/S /C "` + command + `"`)
+}
+
+// execNewlineError 是拒绝多行 exec 命令时写给客户端的那一行 (命令里的换行在 handleSession 里就拦下了)
+const execNewlineError = "minissh: exec 命令里不能有换行；多行脚本请走脚本通道 (ssh -T 主机 < a.ps1，或把命令写成 minissh-script)"
+
 func runExec(ch ssh.Channel, command string) {
-	// 命令串原样接在 cmd /C 后面, 和在 cmd 窗口里敲的效果一致: 双引号、带空格的路径、结尾的反斜杠都正常。
+	// 命令串原样交给 cmd (cmdCommandLine), 和在 cmd 窗口里敲的效果一致: 双引号、带空格的路径、结尾的反斜杠都正常。
 	// 不用 exec.Command("cmd", "/C", command): 那样 Go 会把整个命令当一个参数转义, 内层引号变成 \",
 	// 带空格的命令被补上一对引号后输出末尾还会多出一个 "
-	command = strings.TrimRight(command, "\r\n")
-	if strings.ContainsAny(command, "\r\n") {
-		// cmd 只执行第一行, 其余部分会被静默丢掉
-		fmt.Fprint(ch.Stderr(), "minissh: exec 命令里不能有换行；多行脚本请走脚本通道 (ssh -T 主机 < a.ps1，或把命令写成 minissh-script)\r\n")
-		ch.SendRequest("exit-status", false, ssh.Marshal(struct{ Status uint32 }{1}))
-		return
-	}
-	cmd := exec.Command("cmd")
-	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CmdLine: "cmd /C " + command}
+	cmd := exec.Command(cmdPath())
+	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CmdLine: cmdCommandLine(command)}
 	stdin, closeStdin := sshStdinPipe(ch)
 	cmd.Stdin = stdin
 	cmd.Stdout = ch
@@ -873,7 +1348,12 @@ func runScript(ch ssh.Channel) {
 
 	var b bytes.Buffer
 	b.Write(utf8BOM)
-	b.WriteString("$ErrorActionPreference = 'Stop'\r\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\ntry {\r\n")
+	// $OutputEncoding 管的是“从管道喂给原生程序 (exe) 的文本用什么编码”, PowerShell 5.1 里默认是 ASCII:
+	// 不设的话 '{"name":"中文"}' | app.exe - 到了程序那里中文全变成问号。用不带 BOM 的 UTF-8。
+	// [Console]::OutputEncoding 管的是另一个方向 (程序输出怎么解码)。
+	// [Console]::InputEncoding 也要设成不带 BOM 的 UTF-8: 前面 chcp 65001 以后它默认是带 BOM 的 UTF-8,
+	// .NET 给原生程序 stdin 建的写入器用的是它, 不改的话管道里的数据开头会多出 3 个 BOM 字节 (JSON 解析器会报错)。
+	b.WriteString("$ErrorActionPreference = 'Stop'\r\n[Console]::OutputEncoding = [Text.Encoding]::UTF8\r\n[Console]::InputEncoding = New-Object System.Text.UTF8Encoding($false)\r\n$OutputEncoding = New-Object System.Text.UTF8Encoding($false)\r\ntry {\r\n")
 	b.WriteString(src)
 	if src != "" && !strings.HasSuffix(src, "\n") {
 		b.WriteString("\r\n")
@@ -889,7 +1369,7 @@ func runScript(ch ssh.Channel) {
 	// 先把控制台代码页切成 65001 再启动 PowerShell: 这样 PowerShell 自己的报错文本(包括语法错误)全部是英文,
 	// 不会在中文 Windows 上混出一段系统代码页编码的中文。退出码经 cmd /C 原样返回。
 	// 路径通过环境变量传入: 临时目录和用户名里有空格、& 之类字符也不会破坏命令行
-	cmd := exec.Command("cmd")
+	cmd := exec.Command(cmdPath())
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		HideWindow: true,
 		CmdLine:    `/C chcp 65001>nul & "%MINISSH_POWERSHELL%" -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "%MINISSH_SCRIPT%"`,
@@ -905,11 +1385,7 @@ func runScript(ch ssh.Channel) {
 
 // powershellPath 返回 Windows PowerShell 5.1 的绝对路径, 不依赖 PATH
 func powershellPath() string {
-	root := os.Getenv("SystemRoot")
-	if root == "" {
-		root = `C:\Windows`
-	}
-	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+	return filepath.Join(windowsDir(), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
 }
 
 // scriptText 把收到的脚本规范成不带 BOM 的 UTF-8 文本 (写临时文件时再统一加 UTF-8 BOM)。
@@ -1064,10 +1540,16 @@ func onStartClicked() {
 }
 
 func onSaveRestartClicked() {
+	// 先校验再停: 不合法的设置 (密码为空、端口不对) 不该把正在跑的服务先停掉
+	s := guiSettings()
+	if err := s.validate(); err != nil {
+		logf("未重启: %v", err)
+		walk.MsgBox(mw, "设置无效", err.Error(), walk.MsgBoxIconWarning)
+		return
+	}
 	if st.running {
 		stopServer()
 	}
-	s := guiSettings()
 	if err := startServer(s); err == nil {
 		saveIni(s)
 		logf("配置已保存，服务已重启")
@@ -1094,7 +1576,7 @@ func onOpenAuthKeysClicked() {
 			return
 		}
 	}
-	if err := exec.Command("notepad.exe", p).Start(); err != nil {
+	if err := exec.Command(system32Path("notepad.exe"), p).Start(); err != nil {
 		logf("打开记事本失败: %v", err)
 	}
 	logf("已打开授权密钥文件: %s", filepath.Base(p))
@@ -1144,9 +1626,8 @@ func main() {
 		as = true
 		dbgLog("首次运行，已生成默认配置: port=%d user=%s", p, u)
 	}
-	if elevated {
-		adminWanted = true
-	}
+	// “想不想提权”只看 ini 和界面。当前进程恰好是提权运行的 (比如从管理员终端里启动) 不代表以后每次都要提权,
+	// 否则这样启动一次之后, 每次打开都会弹 UAC。
 	st.adminWanted = adminWanted
 
 	// user asked for admin but we are not elevated: relange self with UAC
@@ -1265,6 +1746,11 @@ func main() {
 		return
 	}
 	dbgLog("窗口创建成功")
+
+	// 编辑控件默认只装得下 30000 个字符, 写满以后再追加的内容会被悄悄丢掉; 放宽到日志缓冲的容量
+	logTE.SetMaxLength(maxLogBytes + 1)
+	uiReady.Store(true)
+	syncLogWidget() // 窗口建好之前记下的日志这时补上
 
 	mw.Closing().Attach(func(cancelled *bool, reason walk.CloseReason) {
 		saveIni(guiSettings())
