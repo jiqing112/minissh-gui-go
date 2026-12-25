@@ -768,7 +768,6 @@ func startServer(s settings) error {
 		st.mu.Unlock()
 		return fmt.Errorf("服务已在运行")
 	}
-	st.port = s.port
 	st.mu.Unlock()
 
 	signer, err := loadHostKey()
@@ -786,6 +785,7 @@ func startServer(s settings) error {
 	dbgLog("startServer: 监听成功 :%d", s.port)
 
 	st.mu.Lock()
+	st.port = s.port // 监听成功才更新, 失败时状态里不留一个没生效的端口
 	st.listener = ln
 	st.running = true
 	st.mu.Unlock()
@@ -914,7 +914,12 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 				PixW, PixH uint32
 				Modes      string
 			}
-			if err := ssh.Unmarshal(req.Payload, &p); err == nil && p.Cols > 0 && p.Rows > 0 {
+			if err := ssh.Unmarshal(req.Payload, &p); err != nil {
+				// 报文解不开就按失败回, 不能让客户端以为终端分配成功了
+				req.Reply(false, nil)
+				continue
+			}
+			if p.Cols > 0 && p.Rows > 0 {
 				ctx.mu.Lock()
 				ctx.ptyW, ctx.ptyH = ptySize(int(p.Cols), int(p.Rows))
 				ctx.mu.Unlock()
@@ -1030,7 +1035,8 @@ func handleSession(ch ssh.Channel, inReqs <-chan *ssh.Request, user string) {
 			srv.Close()
 			return
 		case "env":
-			req.Reply(true, nil)
+			// 不转发环境变量, 进程用系统默认环境; 按实际行为回拒绝, 不对客户端撒谎
+			req.Reply(false, nil)
 		case "signal":
 			req.Reply(true, nil)
 		default:
@@ -1623,7 +1629,10 @@ func main() {
 		if pw == "" {
 			pw = genPassword(16)
 		}
-		as = true
+		// 显式传了 -autostart (包括 -autostart=false) 就听参数的, 不默认打开
+		if !flagPassed("-autostart") {
+			as = true
+		}
 		dbgLog("首次运行，已生成默认配置: port=%d user=%s", p, u)
 	}
 	// “想不想提权”只看 ini 和界面。当前进程恰好是提权运行的 (比如从管理员终端里启动) 不代表以后每次都要提权,
@@ -1636,6 +1645,10 @@ func main() {
 		dbgLog("管理员自启: 尝试提权重启...")
 		if relaunchElevatedErr := relaunchElevated(); relaunchElevatedErr != nil {
 			dbgLog("提权重启失败(用户取消或出错), 继续以普通权限运行: %v", relaunchElevatedErr)
+			// UAC 被拒就不再看成"想提权", 否则关窗时又把 admin=1 存回 ini, 下次启动再弹一次 UAC。
+			// 和 onAdminChkClicked 里提权失败的处理保持一致。
+			st.adminWanted = false
+			adminWanted = false
 		} else {
 			dbgLog("提权重启成功，退出当前实例")
 			return
@@ -1753,7 +1766,21 @@ func main() {
 	syncLogWidget() // 窗口建好之前记下的日志这时补上
 
 	mw.Closing().Attach(func(cancelled *bool, reason walk.CloseReason) {
-		saveIni(guiSettings())
+		// 先校验再保存, 和「保存并重启服务」同一套规矩: 不合法的设置不写进 ini。
+		// parseIni 读的时候会把不合法的值静默忽略、首尾空白会被去掉, 照界面原样存一份,
+		// 下次读出来就变了样 (密码带尾随空格存一次就登不上), 界面显示的和实际生效的对不上。
+		s := guiSettings()
+		if err := s.validate(); err != nil {
+			dbgLog("关闭窗口时设置无效, 未保存: %v", err)
+			if walk.MsgBox(mw, "设置无效",
+				err.Error()+"\n\n点「是」不保存设置直接关闭，点「否」留下修改设置。",
+				walk.MsgBoxYesNo|walk.MsgBoxIconWarning) != walk.DlgCmdYes {
+				*cancelled = true
+				return
+			}
+			return
+		}
+		saveIni(s)
 		dbgLog("窗口关闭，配置已保存")
 	})
 
